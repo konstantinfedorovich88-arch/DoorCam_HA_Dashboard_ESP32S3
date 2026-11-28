@@ -144,7 +144,7 @@ static const char EDITOR[] =
 "<h2>DoorCam — главный экран</h2><p>Редактор карточек Home Assistant</p>"
 "<label>Код настройки с дисплея</label><input id='code' maxlength='12' autocomplete='off' placeholder='12 символов'>"
 "<div class='tools'><button onclick='load()'>Загрузить</button><button onclick='save()'>Сохранить в панели</button>"
-"</div><div class='workspace'><div class='screen'><div class='head'><b>Мой дом</b><strong id='clock'>--:--</strong><small id='date'></small></div><div class='viewport'><div id='grid' class='grid'></div></div><div class='footer'><span>Мастер выключатель</span><span>Просмотр камеры</span></div></div><section class='props'>"
+"</div><div class='workspace'><div class='screen'><div class='head'><b>Мой дом</b><strong id='clock'>--:--</strong><small id='date'></small></div><div class='viewport'><div id='grid' class='grid'></div></div><div class='footer'><span>Мастер выключатель</span><span>Просмотр камеры</span></div></div><section class='props'><dialog id='picker' style='background:#172335;color:white;border:1px solid #61718a;border-radius:12px;width:min(90vw,600px)'><h3>Сущности Home Assistant</h3><input id='search' placeholder='Поиск по названию или Entity ID' oninput='filterCatalog()'><select id='domain' onchange='filterCatalog()'><option value=''>Все типы</option><option>sensor</option><option>binary_sensor</option><option>light</option><option>switch</option><option>climate</option><option>weather</option></select><div id='results' style='max-height:45vh;overflow:auto'></div><div class='tools'><button onclick='manualAdd()'>Вручную</button><button onclick=\"$('picker').close()\">Закрыть</button></div></dialog>"
 "<h3>Выбранная карточка</h3><label>Название</label><input id='title' maxlength='63' oninput='edit()'>"
 "<label>Entity ID Home Assistant</label><input id='entity' maxlength='79' oninput='edit()' placeholder='sensor.temperature'>"
 "<label>Второй датчик (влажность)</label><input id='entity2' maxlength='79' oninput='edit()' placeholder='sensor.humidity'>"
@@ -162,7 +162,8 @@ static const char EDITOR[] =
 "$('size').value=c&&c.size==='wide'?'wide':'half';$('column').value=c?.column||'auto';$('current').checked=c?.show_current!==false;$('forecast').checked=c?.show_forecast!==false;$('weather').hidden=c?.entity_id!=='weather.home_assistant'}"
 "function edit(){if(selected<0)return;const c=cards[selected];c.title=$('title').value;"
 "c.entity_id=$('entity').value;c.entity_id_2=$('entity2').value;c.size=$('size').value;c.column=$('column').value;if(c.entity_id==='weather.home_assistant'){c.show_current=$('current').checked;c.show_forecast=$('forecast').checked} $('weather').hidden=c.entity_id!=='weather.home_assistant';drawGrid()}"
-"function add(){if(!loaded){status('Сначала загрузите конфигурацию');return}if(cards.length>=8){status('Максимум 8 карточек');return}"
+"let catalog=[];async function add(){if(!loaded||cards.length>=8){status('Загрузите конфигурацию; максимум 8 карточек');return} $('picker').showModal();$('results').textContent='Загрузка...';try{let r=await fetch('/dashboard/entities',{headers:{'X-DoorCam-Code':$('code').value.trim()}});if(!r.ok)throw Error('HTTP '+r.status);catalog=await r.json();filterCatalog()}catch(e){$('results').textContent='Ошибка: '+e.message}}function filterCatalog(){let q=$('search').value.toLowerCase(),domain=$('domain').value,g=$('results');g.replaceChildren();let list=catalog.filter(c=>(!domain||c.entity_id.startsWith(domain+'.'))&&(c.title+' '+c.entity_id).toLowerCase().includes(q));if(!list.length)g.textContent='Нет сущностей';for(const c of list){let b=document.createElement('button');b.style.cssText='display:block;width:100%;text-align:left;margin:6px 0';b.textContent=c.title+' — '+c.entity_id;b.onclick=()=>{if(cards.length>=8)return;cards.push({title:c.title,entity_id:c.entity_id,size:'half'});selected=cards.length-1;$('picker').close();draw()};g.append(b)}}"
+"function manualAdd(){$('picker').close();if(!loaded){status('Сначала загрузите конфигурацию');return}if(cards.length>=8){status('Максимум 8 карточек');return}"
 "cards.push({title:'Новая карточка',entity_id:'',entity_id_2:'',size:'normal'});selected=cards.length-1;draw()}"
 "function move(n){let j=selected+n;if(selected<0||j<0||j>=cards.length)return;"
 "[cards[selected],cards[j]]=[cards[j],cards[selected]];selected=j;draw()}"
@@ -224,6 +225,34 @@ static bool valid_card_string(const char *s, size_t max_len)
     for (const unsigned char *p = (const unsigned char *)s; *p; ++p)
         if (*p < 0x20 || *p == 0x7f) return false;
     return true;
+}
+
+extern unsigned dashboard_ha_catalog_get(unsigned offset,dashboard_ha_entity_t *out,unsigned cap);
+static esp_err_t entities_get(httpd_req_t *req)
+{
+    if (!config_authorized(req)) {
+        httpd_resp_set_status(req,"403 Forbidden");
+        return httpd_resp_sendstr(req,"Incorrect setup code");
+    }
+    httpd_resp_set_type(req,"application/json; charset=utf-8");
+    httpd_resp_set_hdr(req,"Cache-Control","no-store");
+    if (httpd_resp_sendstr_chunk(req,"[")!=ESP_OK) return ESP_FAIL;
+    dashboard_ha_entity_t item;
+    for (unsigned i=0;i<256 && dashboard_ha_catalog_get(i,&item,1);i++) {
+        cJSON *obj=cJSON_CreateObject();
+        if (!obj) return ESP_FAIL;
+        cJSON_AddStringToObject(obj,"title",item.title);
+        cJSON_AddStringToObject(obj,"entity_id",item.entity_id);
+        char *json=cJSON_PrintUnformatted(obj);
+        cJSON_Delete(obj);
+        if (!json) return ESP_FAIL;
+        esp_err_t err=i?httpd_resp_sendstr_chunk(req,","):ESP_OK;
+        if (err==ESP_OK) err=httpd_resp_sendstr_chunk(req,json);
+        cJSON_free(json);
+        if (err!=ESP_OK) return err;
+    }
+    if (httpd_resp_sendstr_chunk(req,"]")!=ESP_OK) return ESP_FAIL;
+    return httpd_resp_sendstr_chunk(req,NULL);
 }
 
 static esp_err_t config_post(httpd_req_t *req)
@@ -302,7 +331,7 @@ esp_err_t dashboard_ha_web_start(void)
     httpd_config_t cfg=HTTPD_DEFAULT_CONFIG();
     cfg.server_port=80;
     cfg.stack_size=6144;
-    cfg.max_uri_handlers=6;
+    cfg.max_uri_handlers=7;
     esp_err_t err=httpd_start(&s_server,&cfg);
     if (err != ESP_OK) return err;
     httpd_uri_t root={.uri="/",.method=HTTP_GET,.handler=page_get};
@@ -313,7 +342,9 @@ esp_err_t dashboard_ha_web_start(void)
         httpd_uri_t editor={.uri="/dashboard",.method=HTTP_GET,.handler=editor_get};
         httpd_uri_t read_config={.uri="/dashboard/config",.method=HTTP_GET,.handler=config_get};
         httpd_uri_t write_config={.uri="/dashboard/config",.method=HTTP_POST,.handler=config_post};
-        err=httpd_register_uri_handler(s_server,&editor);
+        httpd_uri_t entities={.uri="/dashboard/entities",.method=HTTP_GET,.handler=entities_get};
+        err=httpd_register_uri_handler(s_server,&entities);
+        if (err == ESP_OK) err=httpd_register_uri_handler(s_server,&editor);
         if (err == ESP_OK) err=httpd_register_uri_handler(s_server,&read_config);
         if (err == ESP_OK) err=httpd_register_uri_handler(s_server,&write_config);
     }
