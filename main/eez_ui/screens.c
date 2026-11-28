@@ -437,6 +437,22 @@ static void weather_icon_update(lv_obj_t *p, const char *state)
         home_label(p,"?",lv_obj_get_width(p)<=32?9:25,lv_obj_get_width(p)<=32?4:20,&ui_font_roboto,0x94a3b8);
 }
 
+static const char *card_icon(cJSON *card)
+{
+    cJSON *v=cJSON_GetObjectItemCaseSensitive(card,"icon");
+    if(!cJSON_IsString(v)) return NULL;
+    const char *k=v->valuestring;
+    if(!strcmp(k,"power")) return LV_SYMBOL_POWER;
+    if(!strcmp(k,"light")) return LV_SYMBOL_IMAGE;
+    if(!strcmp(k,"wifi")) return LV_SYMBOL_WIFI;
+    if(!strcmp(k,"battery")) return LV_SYMBOL_BATTERY_FULL;
+    if(!strcmp(k,"home")) return LV_SYMBOL_HOME;
+    if(!strcmp(k,"audio")) return LV_SYMBOL_AUDIO;
+    if(!strcmp(k,"settings")) return LV_SYMBOL_SETTINGS;
+    if(!strcmp(k,"check")) return LV_SYMBOL_OK;
+    return NULL;
+}
+
 static void home_dynamic_rebuild(const char *json)
 {
     if (!home_dynamic_area) return;
@@ -519,7 +535,12 @@ static void home_dynamic_rebuild(const char *json)
             lv_obj_set_style_bg_color(panel,lv_color_hex(card_color(card,"bg",0x101827)),0);
             const char *heading_text = !strcmp(title->valuestring, "0xa4c13884c062e7b9") ? "Климат" : title->valuestring;
             lv_obj_t *heading = home_label(panel, heading_text, 12, 12, &ui_font_roboto, 0xb9cbe0);
-            lv_obj_set_width(heading, wide ? 744 : 350);
+            const char *symbol=card_icon(card);
+            if(symbol){
+                lv_obj_t *ico=home_label(panel,symbol,wide?736:342,12,LV_FONT_DEFAULT,card_color(card,"ic",0x7fc8f8));
+                lv_obj_set_width(ico,28);
+            }
+            lv_obj_set_width(heading, (wide ? 744 : 350)-(symbol?40:0));
             lv_label_set_long_mode(heading, LV_LABEL_LONG_DOT);
             lv_obj_set_hidden(heading,!card_option_enabled(card,"show_title"));
             unsigned index = home_dynamic_count++;
