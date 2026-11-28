@@ -453,6 +453,14 @@ static const char *card_icon(cJSON *card)
     return NULL;
 }
 
+static lv_obj_t *control_panels[HOME_DYNAMIC_MAX],*control_icons[HOME_DYNAMIC_MAX],*control_sliders[HOME_DYNAMIC_MAX];
+static uint32_t control_colors[HOME_DYNAMIC_MAX][2][3];
+extern int dashboard_ha_brightness(const char *id);
+extern bool dashboard_ha_set_brightness(const char *id,int pct);
+static void brightness_release(lv_event_t *e){
+ unsigned i=(unsigned)(uintptr_t)lv_event_get_user_data(e);
+ if(i<home_dynamic_count&&control_sliders[i])dashboard_ha_set_brightness(home_dynamic_entity_ids[i][0],lv_slider_get_value(control_sliders[i]));
+}
 extern bool dashboard_ha_control(const char *entity,bool on);
 static void home_control_click(lv_event_t *e)
 {
@@ -469,6 +477,7 @@ static void home_dynamic_rebuild(const char *json)
 {
     if (!home_dynamic_area) return;
     lv_obj_clean(home_dynamic_area);
+    memset(control_panels,0,sizeof(control_panels));memset(control_icons,0,sizeof(control_icons));memset(control_sliders,0,sizeof(control_sliders));
     memset(home_dynamic_values, 0, sizeof(home_dynamic_values));
     memset(weather_icons, 0, sizeof(weather_icons));
     memset(daily_labels,0,sizeof(daily_labels));
@@ -547,9 +556,10 @@ static void home_dynamic_rebuild(const char *json)
             lv_obj_set_style_bg_color(panel,lv_color_hex(card_color(card,"bg",0x101827)),0);
             const char *heading_text = !strcmp(title->valuestring, "0xa4c13884c062e7b9") ? "Климат" : title->valuestring;
             lv_obj_t *heading = home_label(panel, heading_text, 12, 12, &ui_font_roboto, 0xb9cbe0);
+            lv_obj_t *ico=NULL;
             const char *symbol=card_icon(card);
             if(symbol){
-                lv_obj_t *ico=home_label(panel,symbol,wide?736:342,12,LV_FONT_DEFAULT,card_color(card,"ic",0x7fc8f8));
+                ico=home_label(panel,symbol,wide?736:342,12,LV_FONT_DEFAULT,card_color(card,"ic",0x7fc8f8));
                 lv_obj_set_width(ico,28);
             }
             lv_obj_set_width(heading, (wide ? 744 : 350)-(symbol?40:0));
@@ -576,6 +586,21 @@ static void home_dynamic_rebuild(const char *json)
             snprintf(home_dynamic_entity_ids[index][0], 80, "%s", entity->valuestring);
             if(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(card,"control")) &&
                (!strncmp(entity->valuestring,"switch.",7)||!strncmp(entity->valuestring,"light.",6))){
+                control_panels[index]=panel;control_icons[index]=ico;
+                control_colors[index][0][0]=card_color(card,"off_bg",0x452329);
+                control_colors[index][1][0]=card_color(card,"on_bg",0x14532d);
+                control_colors[index][0][1]=card_color(card,"off_fg",0xf87171);
+                control_colors[index][1][1]=card_color(card,"on_fg",0x6ee7a0);
+                control_colors[index][0][2]=card_color(card,"off_ic",0x94a3b8);
+                control_colors[index][1][2]=card_color(card,"on_ic",0xfacc15);
+                cJSON *mode=cJSON_GetObjectItemCaseSensitive(card,"control_mode");
+                if(cJSON_IsString(mode)&&!strcmp(mode->valuestring,"slider")&&!strncmp(entity->valuestring,"light.",6)){
+                    control_sliders[index]=lv_slider_create(panel);
+                    lv_obj_set_pos(control_sliders[index],20,100);
+                    lv_obj_set_size(control_sliders[index],wide?730:330,12);
+                    lv_slider_set_range(control_sliders[index],0,100);
+                    lv_obj_add_event_cb(control_sliders[index],brightness_release,LV_EVENT_RELEASED,(void *)(uintptr_t)index);
+                }
                 lv_obj_set_clickable(panel,true);
                 lv_obj_add_event_cb(panel,home_control_click,LV_EVENT_CLICKED,(void *)(uintptr_t)index);
             }
@@ -745,6 +770,20 @@ static void home_dynamic_tick(void)
                 const lv_font_t *font = numeric && !home_small_text[i] ? HOME_VALUE_FONT : &ui_font_roboto;
                 if (lv_obj_get_style_text_font(home_dynamic_values[i][j], 0) != font)
                     lv_obj_set_style_text_font(home_dynamic_values[i][j], font, 0);
+            }
+            if(j==0&&control_panels[i]){
+                bool on=!strcmp(display,"on"),off=!strcmp(display,"off");
+                if(on||off){
+                    unsigned k=on?1:0;
+                    lv_obj_set_style_bg_color(control_panels[i],lv_color_hex(control_colors[i][k][0]),0);
+                    lv_obj_set_style_text_color(home_dynamic_values[i][0],lv_color_hex(control_colors[i][k][1]),0);
+                    if(control_icons[i])lv_obj_set_style_text_color(control_icons[i],lv_color_hex(control_colors[i][k][2]),0);
+                    display=on?"Включено":"Выключено";
+                    if(control_sliders[i]&&!lv_obj_has_state(control_sliders[i],LV_STATE_PRESSED)){
+                        int pct=dashboard_ha_brightness(home_dynamic_entity_ids[i][0]);
+                        if(pct>=0)lv_slider_set_value(control_sliders[i],pct,LV_ANIM_OFF);
+                    }
+                }
             }
             char humidity[160];
             if (j == 1 && strstr(home_dynamic_entity_ids[i][j], "humidity")) {
