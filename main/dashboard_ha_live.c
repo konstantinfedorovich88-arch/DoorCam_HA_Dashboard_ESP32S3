@@ -37,6 +37,13 @@ static bool s_started;
 static unsigned s_next_id, s_forecast_id, s_panel_id, s_states_id;
 static bool s_refresh_pending, s_initial_pending, s_panel_pending;
 static TaskHandle_t s_tx_task;
+static char s_control[80];
+static bool s_control_on;
+bool dashboard_ha_control(const char *entity,bool on){
+ if(!entity||!s_mutex||strlen(entity)>=sizeof(s_control)|| (strncmp(entity,"switch.",7)&&strncmp(entity,"light.",6)))return false;
+ for(const char *p=entity;*p;p++)if(!((*p>='a'&&*p<='z')||(*p>='0'&&*p<='9')||*p=='_'||*p=='.'))return false;
+ xSemaphoreTake(s_mutex,portMAX_DELAY);bool ok=s_snapshot.connected&&!s_control[0];if(ok){snprintf(s_control,sizeof(s_control),"%s",entity);s_control_on=on;}xSemaphoreGive(s_mutex);if(ok&&s_tx_task)xTaskNotifyGive(s_tx_task);return ok;
+}
 
 /* Only the TX task sends authenticated commands. The event callback never
  * waits for it, and the snapshot mutex is never held during network I/O. */
@@ -47,12 +54,16 @@ static void ha_tx_task(void *arg)
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(250));
         for (;;) {
             const char *body = NULL;
+            char control_body[256];
             unsigned id = 0;
             xSemaphoreTake(s_mutex, portMAX_DELAY);
             if (s_snapshot.connected) {
                 if (s_initial_pending) {
                     s_initial_pending = false;
                     body = "\"type\":\"subscribe_events\",\"event_type\":\"state_changed\"";
+                } else if (s_control[0]) {
+                    snprintf(control_body,sizeof(control_body),"\"type\":\"call_service\",\"domain\":\"%s\",\"service\":\"%s\",\"target\":{\"entity_id\":\"%s\"}",!strncmp(s_control,"light.",6)?"light":"switch",s_control_on?"turn_on":"turn_off",s_control);
+                    s_control[0]=0;body=control_body;
                 } else if (!s_forecast_id) {
                     body = "\"type\":\"call_service\",\"domain\":\"weather\",\"service\":\"get_forecasts\",\"service_data\":{\"type\":\"daily\"},\"target\":{\"entity_id\":\"weather.home_assistant\"},\"return_response\":true";
                     s_forecast_id = s_next_id + 1;
