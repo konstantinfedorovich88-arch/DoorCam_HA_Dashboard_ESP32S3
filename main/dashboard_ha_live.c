@@ -39,11 +39,17 @@ static bool s_refresh_pending, s_initial_pending, s_panel_pending;
 static TaskHandle_t s_tx_task;
 static char s_control[80];
 static bool s_control_on;
-bool dashboard_ha_control(const char *entity,bool on){
+static int s_control_pct=-1;
+static int s_brightness[HA_CATALOG_MAX];
+int dashboard_ha_brightness(const char *id){int v=-1;if(!s_mutex)return v;xSemaphoreTake(s_mutex,portMAX_DELAY);if(s_snapshot.connected)for(unsigned i=0;i<s_catalog_count;i++)if(!strcmp(id,s_catalog[i].entity_id)){v=s_brightness[i];break;}xSemaphoreGive(s_mutex);return v;}
+static bool control_request(const char *entity,bool on,int pct){
  if(!entity||!s_mutex||strlen(entity)>=sizeof(s_control)|| (strncmp(entity,"switch.",7)&&strncmp(entity,"light.",6)))return false;
  for(const char *p=entity;*p;p++)if(!((*p>='a'&&*p<='z')||(*p>='0'&&*p<='9')||*p=='_'||*p=='.'))return false;
- xSemaphoreTake(s_mutex,portMAX_DELAY);bool ok=s_snapshot.connected&&!s_control[0];if(ok){snprintf(s_control,sizeof(s_control),"%s",entity);s_control_on=on;}xSemaphoreGive(s_mutex);if(ok&&s_tx_task)xTaskNotifyGive(s_tx_task);return ok;
+ xSemaphoreTake(s_mutex,portMAX_DELAY);bool ok=s_snapshot.connected&&!s_control[0];if(ok){snprintf(s_control,sizeof(s_control),"%s",entity);s_control_on=on;s_control_pct=pct;}xSemaphoreGive(s_mutex);if(ok&&s_tx_task)xTaskNotifyGive(s_tx_task);return ok;
 }
+
+bool dashboard_ha_control(const char *entity,bool on){return control_request(entity,on,-1);}
+bool dashboard_ha_set_brightness(const char *entity,int pct){return entity&&!strncmp(entity,"light.",6)&&pct>=0&&pct<=100&&control_request(entity,pct>0,pct);}
 
 /* Only the TX task sends authenticated commands. The event callback never
  * waits for it, and the snapshot mutex is never held during network I/O. */
@@ -63,6 +69,7 @@ static void ha_tx_task(void *arg)
                     body = "\"type\":\"subscribe_events\",\"event_type\":\"state_changed\"";
                 } else if (s_control[0]) {
                     snprintf(control_body,sizeof(control_body),"\"type\":\"call_service\",\"domain\":\"%s\",\"service\":\"%s\",\"target\":{\"entity_id\":\"%s\"}",!strncmp(s_control,"light.",6)?"light":"switch",s_control_on?"turn_on":"turn_off",s_control);
+                    if(s_control_pct>0){size_t n=strlen(control_body);snprintf(control_body+n,sizeof(control_body)-n,",\"service_data\":{\"brightness_pct\":%d}",s_control_pct);}
                     s_control[0]=0;body=control_body;
                 } else if (!s_forecast_id) {
                     body = "\"type\":\"call_service\",\"domain\":\"weather\",\"service\":\"get_forecasts\",\"service_data\":{\"type\":\"daily\"},\"target\":{\"entity_id\":\"weather.home_assistant\"},\"return_response\":true";
@@ -264,6 +271,11 @@ static void parse_state(cJSON *item)
         save_entity(id->valuestring,state->valuestring,
                     cJSON_IsString(friendly)?friendly->valuestring:NULL,
                     cJSON_IsString(unit)?unit->valuestring:NULL);
+    if(cJSON_IsString(id)&&cJSON_IsString(state)&&!strncmp(id->valuestring,"light.",6)){
+        cJSON *b=cJSON_GetObjectItemCaseSensitive(attrs,"brightness");
+        int pct=!strcmp(state->valuestring,"off")?0:cJSON_IsNumber(b)?(b->valueint*100+127)/255:-1;
+        xSemaphoreTake(s_mutex,portMAX_DELAY);for(unsigned i=0;i<s_catalog_count;i++)if(!strcmp(id->valuestring,s_catalog[i].entity_id)){s_brightness[i]=pct;break;}xSemaphoreGive(s_mutex);
+    }
 }
 
 
