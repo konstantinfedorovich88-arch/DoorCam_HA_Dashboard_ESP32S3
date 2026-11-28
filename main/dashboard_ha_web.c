@@ -1,3 +1,8 @@
+#include "esp_app_format.h"
+#include "esp_ota_ops.h"
+#include "esp_app_desc.h"
+#include "esp_system.h"
+#include "freertos/task.h"
 #include "dashboard_ha.h"
 #include "esp_http_server.h"
 #include "esp_random.h"
@@ -141,7 +146,7 @@ static const char EDITOR[] =
 ".workspace{display:grid;grid-template-columns:minmax(0,800px) minmax(250px,1fr);gap:20px;align-items:start}.screen{background:#101827;border:1px solid #475569;border-radius:12px;padding:1.5%;aspect-ratio:800/480;display:flex;flex-direction:column;box-sizing:border-box;container-type:inline-size}.head{display:grid;grid-template-columns:1fr 1fr 1fr;align-items:center;height:12%;border-bottom:1px solid #334155}.head b{color:#6ee7a0;font-size:3.6cqw}.head strong{text-align:center;font-size:5.5cqw}.head small{text-align:right;font-size:2.2cqw}.viewport{flex:1;overflow:auto;min-height:0;margin:1% 0}.grid{position:relative}.card{position:absolute;box-sizing:border-box;background:#1d3044;padding:1.5%;border-radius:8px;cursor:pointer;overflow:hidden;font-size:2.4cqw}.card strong{display:block;font-size:4cqw;margin-top:1%}.card small{display:block;color:#7fc8f8;font-size:2cqw}.footer{display:flex;gap:2%;height:15%;align-items:stretch}.footer span{background:#24354b;border-radius:8px;flex:1;display:grid;place-items:center;font-size:2.4cqw}.addcard{border:1px dashed #7fc8f8;background:transparent;color:#7fc8f8;display:grid;place-items:center}.props{background:#172335;padding:16px;border-radius:12px}@media(max-width:900px){.workspace{grid-template-columns:1fr}}"
 ".card.sel{outline:2px solid #60a5fa}.card[draggable=true]{cursor:grab}.card.dragover{outline:2px dashed #6ee7a0}.grid.dragging{background:linear-gradient(90deg,#29466455 49%,transparent 49%,transparent 51%,#29466455 51%)}.wide{grid-column:span 2}.tools{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}"
 "label{display:block;margin:10px 0 5px}small{color:#cbd5e1}</style>"
-"<h2>DoorCam — главный экран</h2><p>Редактор карточек Home Assistant</p>"
+"<a href='/firmware' style='color:#7fc8f8'>Обновление прошивки</a><h2>DoorCam — главный экран</h2><p>Редактор карточек Home Assistant</p>"
 "<label>Код настройки с дисплея</label><input id='code' maxlength='12' autocomplete='off' placeholder='12 символов'>"
 "<div class='tools'><button onclick='load()'>Загрузить</button><button onclick='save()'>Сохранить в панели</button>"
 "</div><p><small>Перетащите карточку в нужную колонку или на другую карточку. Для применения нажмите Сохранить.</small></p><div class='workspace'><div class='screen'><div class='head'><b>Мой дом</b><strong id='clock'>--:--</strong><small id='date'></small></div><div class='viewport'><div id='grid' class='grid'></div></div><div class='footer'><span>Мастер выключатель</span><span>Просмотр камеры</span></div></div><section class='props'><dialog id='picker' style='background:#172335;color:white;border:1px solid #61718a;border-radius:12px;width:min(90vw,600px)'><h3>Сущности Home Assistant</h3><input id='search' placeholder='Поиск по названию или Entity ID' oninput='filterCatalog()'><select id='domain' onchange='filterCatalog()'><option value=''>Все типы</option><option>sensor</option><option>binary_sensor</option><option>light</option><option>switch</option><option>climate</option><option>weather</option></select><div id='results' style='max-height:45vh;overflow:auto'></div><div class='tools'><button onclick='manualAdd()'>Вручную</button><button onclick=\"$('picker').close()\">Закрыть</button></div></dialog>"
@@ -324,6 +329,45 @@ static esp_err_t config_post(httpd_req_t *req)
     return httpd_resp_sendstr(req, "Saved");
 }
 
+static esp_err_t firmware_get(httpd_req_t *req)
+{
+    httpd_resp_set_type(req,"text/html; charset=utf-8");
+    httpd_resp_set_hdr(req,"Cache-Control","no-store");
+    const esp_app_desc_t *app=esp_app_get_description();
+    char info[256];
+    snprintf(info,sizeof(info),"<p>Version: %.32s | Build: %.16s %.16s</p>",app->version,app->date,app->time);
+    httpd_resp_sendstr_chunk(req,"<!doctype html><meta charset='utf-8'><meta name='viewport' content='width=device-width'><title>DoorCam OTA</title><style>body{background:#101827;color:white;font:18px system-ui;max-width:650px;margin:30px auto;padding:20px}input,button{padding:12px;margin:10px 0}progress{width:100%}a{color:#7fc8f8}</style><a href='/dashboard'>Карточки</a><h2>Обновление прошивки</h2>");
+    httpd_resp_sendstr_chunk(req,info);
+    httpd_resp_sendstr_chunk(req,"<p>Только BIN приложения ESP32-S3 DoorCam. Не отключайте питание.</p><input id='code' type='password' maxlength='12' placeholder='Код настройки'><br><input id='file' type='file' accept='.bin'><br><button id='go' onclick='upload()'>Обновить</button><progress id='progress' max='100' value='0'></progress><p id='status'></p><script>function upload(){const f=document.getElementById('file').files[0],c=document.getElementById('code').value.trim(),b=document.getElementById('go'),s=document.getElementById('status');if(!f||!c)return;if(!confirm('Установить прошивку и перезагрузить панель?'))return;b.disabled=true;let x=new XMLHttpRequest();x.open('POST','/firmware/upload');x.setRequestHeader('X-DoorCam-Code',c);x.setRequestHeader('Content-Type','application/octet-stream');x.upload.onprogress=e=>{if(e.lengthComputable)document.getElementById('progress').value=e.loaded/e.total*100};x.onload=()=>{s.textContent=x.responseText;b.disabled=x.status===200};x.onerror=()=>{s.textContent='Ошибка связи. Проверьте панель перед повтором';b.disabled=false};x.send(f)}</script>");
+    return httpd_resp_sendstr_chunk(req,NULL);
+}
+static void ota_restart(void *arg){(void)arg;vTaskDelay(pdMS_TO_TICKS(1500));esp_restart();}
+static esp_err_t firmware_upload(httpd_req_t *req)
+{
+    if(!config_authorized(req)){httpd_resp_set_status(req,"403 Forbidden");return httpd_resp_sendstr(req,"Incorrect setup code");}
+    const esp_partition_t *part=esp_ota_get_next_update_partition(NULL);
+    if(!part||req->content_len<sizeof(esp_image_header_t)+sizeof(esp_image_segment_header_t)+sizeof(esp_app_desc_t)||req->content_len>part->size){httpd_resp_set_status(req,"400 Bad Request");return httpd_resp_sendstr(req,"Invalid image size or missing OTA partition");}
+    uint8_t *buf=malloc(4096);
+    if(!buf)return httpd_resp_send_500(req);
+    size_t got=0;
+    const size_t header=sizeof(esp_image_header_t)+sizeof(esp_image_segment_header_t)+sizeof(esp_app_desc_t);
+    while(got<header){int n=httpd_req_recv(req,(char *)buf+got,header-got);if(n<=0){free(buf);return ESP_FAIL;}got+=n;}
+    esp_app_desc_t desc;memcpy(&desc,buf+sizeof(esp_image_header_t)+sizeof(esp_image_segment_header_t),sizeof(desc));
+    if(buf[0]!=ESP_IMAGE_HEADER_MAGIC||desc.magic_word!=ESP_APP_DESC_MAGIC_WORD||strncmp(desc.project_name,esp_app_get_description()->project_name,sizeof(desc.project_name))){free(buf);httpd_resp_set_status(req,"400 Bad Request");return httpd_resp_sendstr(req,"Wrong application image");}
+    esp_ota_handle_t handle;
+    esp_err_t err=esp_ota_begin(part,req->content_len,&handle);
+    if(err!=ESP_OK){free(buf);return httpd_resp_send_500(req);}
+    err=esp_ota_write(handle,buf,got);
+    while(err==ESP_OK&&got<req->content_len){size_t left=req->content_len-got;int n=httpd_req_recv(req,(char *)buf,left>4096?4096:left);if(n<=0){err=ESP_FAIL;break;}err=esp_ota_write(handle,buf,n);got+=n;}
+    free(buf);
+    if(err!=ESP_OK){esp_ota_abort(handle);return httpd_resp_send_500(req);}
+    err=esp_ota_end(handle);
+    if(err==ESP_OK)err=esp_ota_set_boot_partition(part);
+    if(err!=ESP_OK)return httpd_resp_send_500(req);
+    if(xTaskCreate(ota_restart,"ota_restart",2048,NULL,5,NULL)!=pdPASS)return httpd_resp_sendstr(req,"Installed. Restart panel manually.");
+    return httpd_resp_sendstr(req,"Installed. Restarting panel.");
+}
+
 void dashboard_ha_setup_code(char *out, unsigned capacity)
 {
     if (!out || !capacity) return;
@@ -338,7 +382,8 @@ esp_err_t dashboard_ha_web_start(void)
     httpd_config_t cfg=HTTPD_DEFAULT_CONFIG();
     cfg.server_port=80;
     cfg.stack_size=6144;
-    cfg.max_uri_handlers=7;
+    cfg.max_uri_handlers=9;
+    cfg.recv_wait_timeout=15;
     esp_err_t err=httpd_start(&s_server,&cfg);
     if (err != ESP_OK) return err;
     httpd_uri_t root={.uri="/",.method=HTTP_GET,.handler=page_get};
@@ -355,6 +400,7 @@ esp_err_t dashboard_ha_web_start(void)
         if (err == ESP_OK) err=httpd_register_uri_handler(s_server,&read_config);
         if (err == ESP_OK) err=httpd_register_uri_handler(s_server,&write_config);
     }
+    if(err==ESP_OK){httpd_uri_t fw={.uri="/firmware",.method=HTTP_GET,.handler=firmware_get};httpd_uri_t upload={.uri="/firmware/upload",.method=HTTP_POST,.handler=firmware_upload};err=httpd_register_uri_handler(s_server,&fw);if(err==ESP_OK)err=httpd_register_uri_handler(s_server,&upload);}
     if (err != ESP_OK) { httpd_stop(s_server); s_server=NULL; return err; }
     ESP_LOGI(TAG,"Local HA setup page available on port 80");
     return ESP_OK;
