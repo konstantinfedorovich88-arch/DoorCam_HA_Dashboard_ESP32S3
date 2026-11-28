@@ -364,6 +364,15 @@ static char home_dynamic_titles[HOME_DYNAMIC_MAX][80];
 static uint32_t home_layout_tick;
 static char cards_ha_layout[2048];
 
+static bool card_option_enabled(cJSON *item,const char *key)
+{
+    return !cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(item,key));
+}
+static bool card_forecast_supported(cJSON *item)
+{
+    cJSON *id=cJSON_GetObjectItemCaseSensitive(item,"entity_id");
+    return cJSON_IsString(id)&&!strcmp(id->valuestring,"weather.home_assistant");
+}
 static void cards_refresh(void)
 {
     cJSON *a=cJSON_GetObjectItemCaseSensitive(cards_edit,"cards");
@@ -379,7 +388,7 @@ static void cards_refresh(void)
         if (!strcmp(name,"0xa4c13884c062e7b9")) name="Климат";
         if (weather && !strcmp(name,"Home Assistant")) name="Погода Gismeteo";
         lv_label_set_text(cards_names[i],name);
-        lv_label_set_text(cards_details[i],weather?"Погода • Прогноз на 7 дней":
+        lv_label_set_text(cards_details[i],weather?(card_forecast_supported(item)?(card_option_enabled(item,"show_current")?(card_option_enabled(item,"show_forecast")?"Погода • Прогноз на 7 дней":"Текущая погода"):(card_option_enabled(item,"show_forecast")?"Прогноз на 7 дней":"Скрыто")):"Погода"):
             cJSON_IsString(cJSON_GetObjectItemCaseSensitive(item,"entity_id_2"))?"Температура • Влажность":"Датчик");
     }
 }
@@ -561,7 +570,7 @@ static cJSON *detail_item(void)
 {
     return cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(cards_edit,"cards"),detail_index);
 }
-static lv_obj_t *detail_layout_status;
+static lv_obj_t *detail_layout_status, *detail_sensor_buttons[2], *detail_weather_buttons[2];
 static void detail_refresh(void)
 {
     cJSON *second=cJSON_GetObjectItemCaseSensitive(detail_item(),"entity_id_2");
@@ -572,12 +581,31 @@ static void detail_refresh(void)
     const char *side=cJSON_IsString(col)&&!strcmp(col->valuestring,"left")?"Слева":cJSON_IsString(col)&&!strcmp(col->valuestring,"right")?"Справа":"Авто";
     char buf[96]; snprintf(buf,sizeof(buf),"%s / %s",width,side);
     lv_label_set_text(detail_layout_status,buf);
+    bool weather=card_forecast_supported(detail_item());
+    for (int i=0;i<2;i++) {
+        lv_obj_set_hidden(detail_sensor_buttons[i],weather);
+        lv_obj_set_hidden(detail_weather_buttons[i],!weather);
+    }
+    if (weather) {
+        lv_label_set_text(detail_secondary,"Отображение погоды");
+        lv_label_set_text(lv_obj_get_child(detail_weather_buttons[0],0),card_option_enabled(detail_item(),"show_current")?"Погода: ВКЛ":"Погода: ВЫКЛ");
+        lv_label_set_text(lv_obj_get_child(detail_weather_buttons[1],0),card_option_enabled(detail_item(),"show_forecast")?"Прогноз: ВКЛ":"Прогноз: ВЫКЛ");
+    }
 }
 static void detail_action(lv_event_t *e)
 {
     int code=(int)(intptr_t)lv_event_get_user_data(e);
     cJSON *item=detail_item();
     if (!item) return;
+    if (code==5 || code==6) {
+        const char *key=code==5?"show_current":"show_forecast";
+        cJSON *v=cJSON_CreateBool(!card_option_enabled(item,key));
+        if (v) {
+            bool ok=cJSON_GetObjectItemCaseSensitive(item,key)?cJSON_ReplaceItemInObjectCaseSensitive(item,key,v):cJSON_AddItemToObject(item,key,v);
+            if (!ok) cJSON_Delete(v);
+        }
+        detail_refresh(); cards_refresh(); lv_label_set_text(cards_status,"Есть изменения"); return;
+    }
     if (code==3 || code==4) {
         const char *key=code==3?"size":"column";
         cJSON *old=cJSON_GetObjectItemCaseSensitive(item,key);
@@ -667,8 +695,10 @@ static void detail_open(lv_event_t *e)
         detail_secondary=home_label(detail_page,"",24,155,&ui_font_roboto,0x7fc8f8);
         lv_obj_set_width(detail_secondary,752);
         lv_label_set_long_mode(detail_secondary,LV_LABEL_LONG_DOT);
-        cards_button(detail_page,"Второй датчик",24,185,370,48,detail_action,1);
-        cards_button(detail_page,"Убрать второй",406,185,370,48,detail_action,2);
+        detail_sensor_buttons[0]=cards_button(detail_page,"Второй датчик",24,185,370,48,detail_action,1);
+        detail_sensor_buttons[1]=cards_button(detail_page,"Убрать второй",406,185,370,48,detail_action,2);
+        detail_weather_buttons[0]=cards_button(detail_page,"Погода: ВКЛ",24,185,370,48,detail_action,5);
+        detail_weather_buttons[1]=cards_button(detail_page,"Прогноз: ВКЛ",406,185,370,48,detail_action,6);
         detail_keyboard=lv_keyboard_create(detail_page);
         lv_obj_set_size(detail_keyboard,800,195);
         lv_obj_align(detail_keyboard,LV_ALIGN_BOTTOM_MID,0,0);
@@ -859,30 +889,10 @@ static void home_dynamic_rebuild(const char *json)
             const char *side=cJSON_IsString(placement)?placement->valuestring:"auto";
             int column=!strcmp(side,"left")?0:!strcmp(side,"right")?1:
                 split?(weather_card?1:0):(next_y[0]<=next_y[1]?0:1);
-            int x=wide?0:column*394;
-            int card_y=wide?(next_y[0]>next_y[1]?next_y[0]:next_y[1]):next_y[column];
-            if (wide) next_y[0]=next_y[1]=card_y+132;
-            else next_y[column]=card_y+132;
-            lv_obj_t *panel = home_card(home_dynamic_area, x, card_y, wide ? 776 : 382, 128);
-            const char *heading_text = !strcmp(title->valuestring, "0xa4c13884c062e7b9") ? "Климат" : title->valuestring;
-            lv_obj_t *heading = home_label(panel, heading_text, 12, 12, &ui_font_roboto, 0xb9cbe0);
-            lv_obj_set_width(heading, wide ? 744 : 350);
-            lv_label_set_long_mode(heading, LV_LABEL_LONG_DOT);
-            unsigned index = home_dynamic_count++;
-            snprintf(home_dynamic_titles[index],sizeof(home_dynamic_titles[index]),"%s",heading_text);
-            bool is_weather = !strncmp(entity->valuestring,"weather.",8);
-            if (is_weather) {
-                weather_icons[index] = lv_obj_create(panel);
-                lv_obj_set_pos(weather_icons[index],12,39);
-                lv_obj_set_size(weather_icons[index],72,72);
-                lv_obj_set_style_bg_opa(weather_icons[index],LV_OPA_TRANSP,0);
-                lv_obj_set_style_border_width(weather_icons[index],0,0);
-                lv_obj_set_style_pad_all(weather_icons[index],0,0);
-                lv_obj_set_scrollable(weather_icons[index],false);
-                weather_icon_update(weather_icons[index],"unknown");
-                if (!strcmp(entity->valuestring,"weather.home_assistant") && !daily_labels[0]) {
+            bool show_current=!card_forecast_supported(card)||card_option_enabled(card,"show_current");
+            if (!show_current) {
+                if (card_forecast_supported(card) && card_option_enabled(card,"show_forecast") && !daily_labels[0]) {
                     int fy=next_y[column];
-                    if (wide) fy=next_y[0];
                     lv_obj_t *forecast=home_card(home_dynamic_area,column*394,fy,382,128);
                     next_y[column]=fy+132;
                     home_label(forecast,"Прогноз на 7 дней",12,0,&ui_font_roboto,0xb9cbe0);
@@ -909,6 +919,30 @@ static void home_dynamic_rebuild(const char *json)
                     }
 
                 }
+
+                continue;
+            }
+            int x=wide?0:column*394;
+            int card_y=wide?(next_y[0]>next_y[1]?next_y[0]:next_y[1]):next_y[column];
+            if (wide) next_y[0]=next_y[1]=card_y+132;
+            else next_y[column]=card_y+132;
+            lv_obj_t *panel = home_card(home_dynamic_area, x, card_y, wide ? 776 : 382, 128);
+            const char *heading_text = !strcmp(title->valuestring, "0xa4c13884c062e7b9") ? "Климат" : title->valuestring;
+            lv_obj_t *heading = home_label(panel, heading_text, 12, 12, &ui_font_roboto, 0xb9cbe0);
+            lv_obj_set_width(heading, wide ? 744 : 350);
+            lv_label_set_long_mode(heading, LV_LABEL_LONG_DOT);
+            unsigned index = home_dynamic_count++;
+            snprintf(home_dynamic_titles[index],sizeof(home_dynamic_titles[index]),"%s",heading_text);
+            bool is_weather = !strncmp(entity->valuestring,"weather.",8);
+            if (is_weather) {
+                weather_icons[index] = lv_obj_create(panel);
+                lv_obj_set_pos(weather_icons[index],12,39);
+                lv_obj_set_size(weather_icons[index],72,72);
+                lv_obj_set_style_bg_opa(weather_icons[index],LV_OPA_TRANSP,0);
+                lv_obj_set_style_border_width(weather_icons[index],0,0);
+                lv_obj_set_style_pad_all(weather_icons[index],0,0);
+                lv_obj_set_scrollable(weather_icons[index],false);
+                weather_icon_update(weather_icons[index],"unknown");
             }
             const lv_font_t *font = has_secondary || is_weather ? &ui_font_roboto : HOME_VALUE_FONT;
             home_dynamic_values[index][0] = home_label(panel, "--", is_weather ? 94 : 12, 41, font, 0xf1f5f9);
@@ -922,6 +956,34 @@ static void home_dynamic_rebuild(const char *json)
                 snprintf(home_dynamic_entity_ids[index][1], 80, "%s", secondary->valuestring);
             }
 
+                if (card_forecast_supported(card) && card_option_enabled(card,"show_forecast") && !daily_labels[0]) {
+                    int fy=next_y[column];
+                    lv_obj_t *forecast=home_card(home_dynamic_area,column*394,fy,382,128);
+                    next_y[column]=fy+132;
+                    home_label(forecast,"Прогноз на 7 дней",12,0,&ui_font_roboto,0xb9cbe0);
+                    for (unsigned d=0;d<7;d++) {
+                        daily_days[d]=home_label(forecast,"--",d*53+3,23,&ui_font_roboto,0xb9cbe0);
+                        daily_lows[d]=home_label(forecast,"--",d*53+3,100,&ui_font_roboto,0x94a3b8);
+                        lv_obj_set_width(daily_days[d],53);
+                        lv_obj_set_width(daily_lows[d],53);
+                        lv_obj_set_style_text_align(daily_days[d],LV_TEXT_ALIGN_CENTER,0);
+                        lv_obj_set_style_text_align(daily_lows[d],LV_TEXT_ALIGN_CENTER,0);
+                        daily_labels[d]=home_label(forecast,"--",d*53+3,78,&ui_font_roboto,0xf1f5f9);
+                        lv_obj_set_width(daily_labels[d],53);
+                        lv_obj_set_style_text_align(daily_labels[d],LV_TEXT_ALIGN_CENTER,0);
+                        daily_icons[d]=lv_obj_create(forecast);
+                        lv_obj_set_pos(daily_icons[d],d*53+13,44);
+                        lv_obj_set_size(daily_icons[d],32,32);
+                        lv_obj_set_style_bg_opa(daily_icons[d],LV_OPA_TRANSP,0);
+                        lv_obj_set_style_border_width(daily_icons[d],0,0);
+                        lv_obj_set_style_pad_all(daily_icons[d],0,0);
+                        lv_obj_set_scrollable(daily_icons[d],false);
+
+
+
+                    }
+
+                }
         }
     }
     cJSON_Delete(root);
