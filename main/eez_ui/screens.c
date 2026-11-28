@@ -587,6 +587,14 @@ static void detail_action(lv_event_t *e)
     lv_obj_set_hidden(detail_page,true);
 }
 static lv_obj_t *detail_keyboard;
+static void detail_keyboard_show(lv_event_t *e)
+{
+    (void)e;
+    lv_keyboard_set_textarea(detail_keyboard,detail_name);
+    lv_obj_set_hidden(detail_keyboard,false);
+    lv_obj_align(detail_keyboard,LV_ALIGN_BOTTOM_MID,0,0);
+    lv_obj_move_foreground(detail_keyboard);
+}
 static const char *detail_ru_map[]={
     "й","ц","у","к","е","н","г","ш","щ","з","х","ъ","\n",
     "ф","ы","в","а","п","р","о","л","д","ж","э","\n",
@@ -640,8 +648,9 @@ static void detail_open(lv_event_t *e)
         cards_button(detail_page,"Второй датчик",24,185,370,48,detail_action,1);
         cards_button(detail_page,"Убрать второй",406,185,370,48,detail_action,2);
         detail_keyboard=lv_keyboard_create(detail_page);
-        lv_obj_set_pos(detail_keyboard,0,285);
         lv_obj_set_size(detail_keyboard,800,195);
+        lv_obj_align(detail_keyboard,LV_ALIGN_BOTTOM_MID,0,0);
+        lv_obj_set_scrollable(detail_keyboard,false);
         lv_keyboard_set_textarea(detail_keyboard,detail_name);
         lv_obj_set_style_text_font(detail_keyboard,&ui_font_roboto,LV_PART_ITEMS);
         lv_keyboard_set_map(detail_keyboard,LV_KEYBOARD_MODE_USER_1,detail_ru_map,detail_ru_ctrl);
@@ -651,6 +660,7 @@ static void detail_open(lv_event_t *e)
         cards_button(detail_page,"EN",412,239,170,40,detail_language,2);
         cards_button(detail_page,"123",606,239,170,40,detail_language,3);
         lv_keyboard_set_mode(detail_keyboard,LV_KEYBOARD_MODE_USER_1);
+        lv_obj_add_event_cb(detail_name,detail_keyboard_show,LV_EVENT_CLICKED,NULL);
     }
     cJSON *t=cJSON_GetObjectItemCaseSensitive(item,"title");
     const char *name=cJSON_IsString(t)?t->valuestring:"";
@@ -659,6 +669,9 @@ static void detail_open(lv_event_t *e)
     detail_refresh();
     lv_obj_set_hidden(detail_page,false);
     lv_obj_move_foreground(detail_page);
+    detail_keyboard_show(NULL);
+    lv_obj_update_layout(detail_page);
+    printf("CARDS keyboard: x=%d y=%d w=%d h=%d hidden=%d\n", (int)lv_obj_get_x(detail_keyboard),(int)lv_obj_get_y(detail_keyboard),(int)lv_obj_get_width(detail_keyboard),(int)lv_obj_get_height(detail_keyboard),(int)lv_obj_is_hidden(detail_keyboard));
 }
 static void cards_create(void)
 {
