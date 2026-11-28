@@ -377,7 +377,7 @@ static void cards_refresh(void)
         const char *name=cJSON_IsString(t)?t->valuestring:"--";
         bool weather=cJSON_IsString(id)&&!strncmp(id->valuestring,"weather.",8);
         if (!strcmp(name,"0xa4c13884c062e7b9")) name="Климат";
-        if (weather) name="Погода Gismeteo";
+        if (weather && !strcmp(name,"Home Assistant")) name="Погода Gismeteo";
         lv_label_set_text(cards_names[i],name);
         lv_label_set_text(cards_details[i],weather?"Погода • Прогноз на 7 дней":
             cJSON_IsString(cJSON_GetObjectItemCaseSensitive(item,"entity_id_2"))?"Температура • Влажность":"Датчик");
@@ -427,7 +427,10 @@ static void cards_action(lv_event_t *e)
     }
     lv_label_set_text(cards_status,err==ESP_OK?"Сохранено":"Ошибка сохранения");
 }
-static lv_obj_t *picker_page;
+static lv_obj_t *picker_page, *detail_page, *detail_name, *detail_secondary;
+static int detail_index=-1;
+static bool picker_secondary;
+static void detail_refresh(void);
 static void cards_back(lv_event_t *e)
 {
     (void)e;
@@ -435,7 +438,9 @@ static void cards_back(lv_event_t *e)
     lv_obj_set_hidden(cards_page,true);
     lv_obj_delete_async(cards_page);
     cards_page=cards_list=cards_status=NULL;
-    picker_page=NULL;
+    picker_page=detail_page=NULL;
+    detail_index=-1;
+    picker_secondary=false;
     cJSON_Delete(cards_edit);
     cards_edit=NULL;
 }
@@ -471,7 +476,7 @@ static void picker_refresh(void)
 static void picker_action(lv_event_t *e)
 {
     int code=(int)(intptr_t)lv_event_get_user_data(e);
-    if (code==10) { lv_obj_set_hidden(picker_page,true); return; }
+    if (code==10) { picker_secondary=false; lv_obj_set_hidden(picker_page,true); return; }
     if (code==11) { if (picker_offset>=6) picker_offset-=6; picker_refresh(); return; }
     if (code==12) {
         if (picker_count==6) {
@@ -483,8 +488,24 @@ static void picker_action(lv_event_t *e)
     if (code<0 || (unsigned)code>=picker_count) return;
     cJSON *a=cJSON_GetObjectItemCaseSensitive(cards_edit,"cards");
     int n=cJSON_GetArraySize(a);
-    if (n>=HOME_DYNAMIC_MAX) { lv_label_set_text(picker_status,"Максимум 8 карточек"); return; }
     const char *id=picker_items[code].entity_id;
+    if (picker_secondary) {
+        cJSON *item=cJSON_GetArrayItem(a,detail_index);
+        cJSON *primary=cJSON_GetObjectItemCaseSensitive(item,"entity_id");
+        if (!item || strncmp(id,"sensor.",7) || (cJSON_IsString(primary)&&!strcmp(primary->valuestring,id))) {
+            lv_label_set_text(picker_status,"Выберите другой датчик"); return;
+        }
+        cJSON *value=cJSON_CreateString(id);
+        if (!value) return;
+        bool ok=cJSON_GetObjectItemCaseSensitive(item,"entity_id_2")?cJSON_ReplaceItemInObjectCaseSensitive(item,"entity_id_2",value):cJSON_AddItemToObject(item,"entity_id_2",value);
+        if (!ok) { cJSON_Delete(value); return; }
+        picker_secondary=false;
+        lv_obj_set_hidden(picker_page,true);
+        detail_refresh(); cards_refresh();
+        lv_label_set_text(cards_status,"Есть изменения");
+        return;
+    }
+    if (n>=HOME_DYNAMIC_MAX) { lv_label_set_text(picker_status,"Максимум 8 карточек"); return; }
     for (int i=0;i<n;i++) {
         cJSON *item=cJSON_GetArrayItem(a,i);
         cJSON *primary=cJSON_GetObjectItemCaseSensitive(item,"entity_id");
@@ -536,6 +557,77 @@ static void cards_picker_open(void)
     lv_obj_set_hidden(picker_page,false);
     lv_obj_move_foreground(picker_page);
 }
+static cJSON *detail_item(void)
+{
+    return cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(cards_edit,"cards"),detail_index);
+}
+static void detail_refresh(void)
+{
+    cJSON *second=cJSON_GetObjectItemCaseSensitive(detail_item(),"entity_id_2");
+    lv_label_set_text(detail_secondary,cJSON_IsString(second)?second->valuestring:"Не выбран");
+}
+static void detail_action(lv_event_t *e)
+{
+    int code=(int)(intptr_t)lv_event_get_user_data(e);
+    cJSON *item=detail_item();
+    if (!item) return;
+    if (code==1) { picker_secondary=true; cards_picker_open(); return; }
+    if (code==2) {
+        cJSON_DeleteItemFromObjectCaseSensitive(item,"entity_id_2");
+        detail_refresh(); cards_refresh();
+        lv_label_set_text(cards_status,"Есть изменения"); return;
+    }
+    const char *name=lv_textarea_get_text(detail_name);
+    if (name && name[0] && strlen(name)<80) {
+        cJSON *v=cJSON_CreateString(name);
+        if (v && !cJSON_ReplaceItemInObjectCaseSensitive(item,"title",v)) cJSON_Delete(v);
+    }
+    cards_refresh();
+    lv_label_set_text(cards_status,"Есть изменения. Сохраните");
+    lv_obj_set_hidden(detail_page,true);
+}
+static void detail_open(lv_event_t *e)
+{
+    detail_index=(int)(intptr_t)lv_event_get_user_data(e);
+    cJSON *item=detail_item();
+    if (!item) return;
+    if (!detail_page) {
+        detail_page=lv_obj_create(cards_page);
+        lv_obj_set_pos(detail_page,0,0);
+        lv_obj_set_size(detail_page,800,480);
+        lv_obj_set_style_bg_color(detail_page,lv_color_hex(0x101827),0);
+        lv_obj_set_style_bg_opa(detail_page,LV_OPA_COVER,0);
+        lv_obj_set_style_pad_all(detail_page,0,0);
+        lv_obj_set_style_border_width(detail_page,0,0);
+        lv_obj_set_scrollable(detail_page,false);
+        home_label(detail_page,"Настройка карточки",24,20,&ui_font_roboto,0xf1f5f9);
+        cards_button(detail_page,"Готово",600,10,176,48,detail_action,0);
+        home_label(detail_page,"Название",24,70,&ui_font_roboto,0x7fc8f8);
+        detail_name=lv_textarea_create(detail_page);
+        lv_obj_set_pos(detail_name,24,98);
+        lv_obj_set_size(detail_name,752,48);
+        lv_textarea_set_one_line(detail_name,true);
+        lv_textarea_set_max_length(detail_name,39);
+        lv_obj_set_style_text_font(detail_name,&ui_font_roboto,0);
+        detail_secondary=home_label(detail_page,"",24,155,&ui_font_roboto,0x7fc8f8);
+        lv_obj_set_width(detail_secondary,752);
+        lv_label_set_long_mode(detail_secondary,LV_LABEL_LONG_DOT);
+        cards_button(detail_page,"Второй датчик",24,185,370,48,detail_action,1);
+        cards_button(detail_page,"Убрать второй",406,185,370,48,detail_action,2);
+        lv_obj_t *kb=lv_keyboard_create(detail_page);
+        lv_obj_set_pos(kb,0,245);
+        lv_obj_set_size(kb,800,235);
+        lv_keyboard_set_textarea(kb,detail_name);
+        lv_keyboard_set_mode(kb,LV_KEYBOARD_MODE_TEXT_LOWER);
+    }
+    cJSON *t=cJSON_GetObjectItemCaseSensitive(item,"title");
+    const char *name=cJSON_IsString(t)?t->valuestring:"";
+    if (!strcmp(name,"0xa4c13884c062e7b9")) name="Климат";
+    lv_textarea_set_text(detail_name,name);
+    detail_refresh();
+    lv_obj_set_hidden(detail_page,false);
+    lv_obj_move_foreground(detail_page);
+}
 static void cards_create(void)
 {
     cards_page=lv_obj_create(lv_layer_top());
@@ -569,6 +661,8 @@ static void cards_create(void)
         lv_obj_set_scrollable(row,false);
         cards_names[i]=home_label(row,"",20,9,&ui_font_roboto,0xf1f5f9);
         lv_obj_set_width(cards_names[i],490);
+        lv_obj_add_flag(cards_names[i],LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(cards_names[i],detail_open,LV_EVENT_CLICKED,(void *)(intptr_t)i);
         lv_label_set_long_mode(cards_names[i],LV_LABEL_LONG_DOT);
         cards_details[i]=home_label(row,"",20,43,&ui_font_roboto,0x7fc8f8);
         cards_button(row,"+",548,15,54,48,cards_action,i*3);
