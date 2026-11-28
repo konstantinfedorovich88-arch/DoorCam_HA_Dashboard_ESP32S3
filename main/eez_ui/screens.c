@@ -356,6 +356,11 @@ static lv_obj_t *home_dynamic_values[HOME_DYNAMIC_MAX][2];
 static char home_dynamic_ids[DASH_HA_WATCH_MAX][80];
 static char home_dynamic_entity_ids[HOME_DYNAMIC_MAX][2][80];
 static char home_layout_last[2048];
+static bool home_small_text[HOME_DYNAMIC_MAX];
+static uint32_t card_color(cJSON *card,const char *key,uint32_t fallback){
+ cJSON *v=cJSON_GetObjectItemCaseSensitive(card,key); if(!cJSON_IsString(v)||strlen(v->valuestring)!=7||v->valuestring[0]!='#')return fallback;
+ uint32_t n=0; for(int i=1;i<7;i++){char c=v->valuestring[i];unsigned d=c>='0'&&c<='9'?c-'0':c>='a'&&c<='f'?c-'a'+10:c>='A'&&c<='F'?c-'A'+10:16;if(d>15)return fallback;n=(n<<4)|d;}return n;
+}
 static unsigned home_dynamic_count;
 static char home_dynamic_titles[HOME_DYNAMIC_MAX][80];
 static uint32_t home_layout_tick;
@@ -511,11 +516,14 @@ static void home_dynamic_rebuild(const char *json)
             if (wide) next_y[0]=next_y[1]=card_y+132;
             else next_y[column]=card_y+132;
             lv_obj_t *panel = home_card(home_dynamic_area, x, card_y, wide ? 776 : 382, 128);
+            lv_obj_set_style_bg_color(panel,lv_color_hex(card_color(card,"bg",0x101827)),0);
             const char *heading_text = !strcmp(title->valuestring, "0xa4c13884c062e7b9") ? "Климат" : title->valuestring;
             lv_obj_t *heading = home_label(panel, heading_text, 12, 12, &ui_font_roboto, 0xb9cbe0);
             lv_obj_set_width(heading, wide ? 744 : 350);
             lv_label_set_long_mode(heading, LV_LABEL_LONG_DOT);
+            lv_obj_set_hidden(heading,!card_option_enabled(card,"show_title"));
             unsigned index = home_dynamic_count++;
+            home_small_text[index]=cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(card,"small_text"));
             snprintf(home_dynamic_titles[index],sizeof(home_dynamic_titles[index]),"%s",heading_text);
             bool is_weather = !strncmp(entity->valuestring,"weather.",8);
             if (is_weather) {
@@ -529,7 +537,7 @@ static void home_dynamic_rebuild(const char *json)
                 weather_icon_update(weather_icons[index],"unknown");
             }
             const lv_font_t *font = has_secondary || is_weather ? &ui_font_roboto : HOME_VALUE_FONT;
-            home_dynamic_values[index][0] = home_label(panel, "--", is_weather ? 94 : 12, 41, font, 0xf1f5f9);
+            home_dynamic_values[index][0] = home_label(panel, "--", is_weather ? 94 : 12, 41, home_small_text[index]?&ui_font_roboto:font, card_color(card,"fg",0xf1f5f9));
             lv_label_set_long_mode(home_dynamic_values[index][0], LV_LABEL_LONG_DOT);
             lv_obj_set_width(home_dynamic_values[index][0], is_weather ? (wide ? 620 : 260) : (wide ? 720 : 340));
             snprintf(home_dynamic_entity_ids[index][0], 80, "%s", entity->valuestring);
@@ -696,7 +704,7 @@ static void home_dynamic_tick(void)
             /* Use the larger Latin font only for numeric values; keep Cyrillic in Roboto. */
             if (j == 0 && !weather_icons[i]) {
                 bool numeric = display[0] && strspn(display, "0123456789+-. ,%°CF") == strlen(display);
-                const lv_font_t *font = numeric ? HOME_VALUE_FONT : &ui_font_roboto;
+                const lv_font_t *font = numeric && !home_small_text[i] ? HOME_VALUE_FONT : &ui_font_roboto;
                 if (lv_obj_get_style_text_font(home_dynamic_values[i][j], 0) != font)
                     lv_obj_set_style_text_font(home_dynamic_values[i][j], font, 0);
             }
