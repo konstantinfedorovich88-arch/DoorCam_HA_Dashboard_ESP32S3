@@ -453,6 +453,18 @@ static const char *card_icon(cJSON *card)
     return NULL;
 }
 
+extern bool dashboard_ha_control(const char *entity,bool on);
+static void home_control_click(lv_event_t *e)
+{
+    unsigned i=(unsigned)(uintptr_t)lv_event_get_user_data(e);
+    if(i>=home_dynamic_count)return;
+    char state[64];
+    const char *id=home_dynamic_entity_ids[i][0];
+    if(!dashboard_ha_watch_get(id,state,sizeof(state)))return;
+    if(!strcmp(state,"on"))dashboard_ha_control(id,false);
+    else if(!strcmp(state,"off"))dashboard_ha_control(id,true);
+}
+
 static void home_dynamic_rebuild(const char *json)
 {
     if (!home_dynamic_area) return;
@@ -562,6 +574,11 @@ static void home_dynamic_rebuild(const char *json)
             lv_label_set_long_mode(home_dynamic_values[index][0], LV_LABEL_LONG_DOT);
             lv_obj_set_width(home_dynamic_values[index][0], is_weather ? (wide ? 620 : 260) : (wide ? 720 : 340));
             snprintf(home_dynamic_entity_ids[index][0], 80, "%s", entity->valuestring);
+            if(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(card,"control")) &&
+               (!strncmp(entity->valuestring,"switch.",7)||!strncmp(entity->valuestring,"light.",6))){
+                lv_obj_set_clickable(panel,true);
+                lv_obj_add_event_cb(panel,home_control_click,LV_EVENT_CLICKED,(void *)(uintptr_t)index);
+            }
             if (has_secondary) {
                 home_dynamic_values[index][1] = home_label(panel, "--", 12, 94, &ui_font_roboto, 0x7fc8f8);
                 lv_label_set_long_mode(home_dynamic_values[index][1], LV_LABEL_LONG_DOT);
