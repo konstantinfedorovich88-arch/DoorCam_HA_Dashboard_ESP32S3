@@ -561,16 +561,36 @@ static cJSON *detail_item(void)
 {
     return cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(cards_edit,"cards"),detail_index);
 }
+static lv_obj_t *detail_layout_status;
 static void detail_refresh(void)
 {
     cJSON *second=cJSON_GetObjectItemCaseSensitive(detail_item(),"entity_id_2");
     lv_label_set_text(detail_secondary,cJSON_IsString(second)?second->valuestring:"Не выбран");
+    cJSON *sz=cJSON_GetObjectItemCaseSensitive(detail_item(),"size");
+    cJSON *col=cJSON_GetObjectItemCaseSensitive(detail_item(),"column");
+    const char *width=cJSON_IsString(sz)&&!strcmp(sz->valuestring,"wide")?"Полная":"Половина";
+    const char *side=cJSON_IsString(col)&&!strcmp(col->valuestring,"left")?"Слева":cJSON_IsString(col)&&!strcmp(col->valuestring,"right")?"Справа":"Авто";
+    char buf[96]; snprintf(buf,sizeof(buf),"%s / %s",width,side);
+    lv_label_set_text(detail_layout_status,buf);
 }
 static void detail_action(lv_event_t *e)
 {
     int code=(int)(intptr_t)lv_event_get_user_data(e);
     cJSON *item=detail_item();
     if (!item) return;
+    if (code==3 || code==4) {
+        const char *key=code==3?"size":"column";
+        cJSON *old=cJSON_GetObjectItemCaseSensitive(item,key);
+        const char *v=cJSON_IsString(old)?old->valuestring:"";
+        const char *next=code==3?(!strcmp(v,"wide")?"half":"wide"):
+            !strcmp(v,"left")?"right":!strcmp(v,"right")?"auto":"left";
+        cJSON *value=cJSON_CreateString(next);
+        if (value) {
+            bool ok=old?cJSON_ReplaceItemInObjectCaseSensitive(item,key,value):cJSON_AddItemToObject(item,key,value);
+            if (!ok) cJSON_Delete(value);
+        }
+        detail_refresh(); lv_label_set_text(cards_status,"Есть изменения"); return;
+    }
     if (code==1) { picker_secondary=true; cards_picker_open(); return; }
     if (code==2) {
         cJSON_DeleteItemFromObjectCaseSensitive(item,"entity_id_2");
@@ -635,7 +655,9 @@ static void detail_open(lv_event_t *e)
         lv_obj_set_scrollable(detail_page,false);
         home_label(detail_page,"Настройка карточки",24,20,&ui_font_roboto,0xf1f5f9);
         cards_button(detail_page,"Готово",600,10,176,48,detail_action,0);
-        home_label(detail_page,"Название",24,70,&ui_font_roboto,0x7fc8f8);
+        detail_layout_status=home_label(detail_page,"",24,65,&ui_font_roboto,0x7fc8f8);
+        cards_button(detail_page,"Ширина",410,60,170,36,detail_action,3);
+        cards_button(detail_page,"Колонка",600,60,176,36,detail_action,4);
         detail_name=lv_textarea_create(detail_page);
         lv_obj_set_pos(detail_name,24,98);
         lv_obj_set_size(detail_name,752,48);
@@ -815,8 +837,7 @@ static void home_dynamic_rebuild(const char *json)
     cJSON *root = cJSON_Parse(json);
     cJSON *cards = cJSON_GetObjectItemCaseSensitive(root, "cards");
     if (cJSON_IsArray(cards)) {
-        int column = 0, y = 0;
-        int climate_y = 0, weather_y = 0;
+        int next_y[2] = {0,0};
         bool split = false;
         cJSON *probe = NULL;
         cJSON_ArrayForEach(probe, cards) {
@@ -833,16 +854,15 @@ static void home_dynamic_rebuild(const char *json)
             if (!cJSON_IsString(title) || !cJSON_IsString(entity)) continue;
             bool has_secondary = cJSON_IsString(secondary) && secondary->valuestring[0];
             bool wide = cJSON_IsString(size) && !strcmp(size->valuestring, "wide");
-            if (wide && column) { column = 0; y += 132; }
             bool weather_card = !strncmp(entity->valuestring,"weather.",8);
-            int x = column ? 394 : 0;
-            int card_y = y;
-            if (split) {
-                wide = false;
-                x = weather_card ? 394 : 0;
-                card_y = weather_card ? weather_y : climate_y;
-                if (weather_card) weather_y += 132; else climate_y += 132;
-            }
+            cJSON *placement=cJSON_GetObjectItemCaseSensitive(card,"column");
+            const char *side=cJSON_IsString(placement)?placement->valuestring:"auto";
+            int column=!strcmp(side,"left")?0:!strcmp(side,"right")?1:
+                split?(weather_card?1:0):(next_y[0]<=next_y[1]?0:1);
+            int x=wide?0:column*394;
+            int card_y=wide?(next_y[0]>next_y[1]?next_y[0]:next_y[1]):next_y[column];
+            if (wide) next_y[0]=next_y[1]=card_y+132;
+            else next_y[column]=card_y+132;
             lv_obj_t *panel = home_card(home_dynamic_area, x, card_y, wide ? 776 : 382, 128);
             const char *heading_text = !strcmp(title->valuestring, "0xa4c13884c062e7b9") ? "Климат" : title->valuestring;
             lv_obj_t *heading = home_label(panel, heading_text, 12, 12, &ui_font_roboto, 0xb9cbe0);
@@ -861,7 +881,10 @@ static void home_dynamic_rebuild(const char *json)
                 lv_obj_set_scrollable(weather_icons[index],false);
                 weather_icon_update(weather_icons[index],"unknown");
                 if (!strcmp(entity->valuestring,"weather.home_assistant") && !daily_labels[0]) {
-                    lv_obj_t *forecast=home_card(home_dynamic_area,394,132,382,128);
+                    int fy=next_y[column];
+                    if (wide) fy=next_y[0];
+                    lv_obj_t *forecast=home_card(home_dynamic_area,column*394,fy,382,128);
+                    next_y[column]=fy+132;
                     home_label(forecast,"Прогноз на 7 дней",12,0,&ui_font_roboto,0xb9cbe0);
                     for (unsigned d=0;d<7;d++) {
                         daily_days[d]=home_label(forecast,"--",d*53+3,23,&ui_font_roboto,0xb9cbe0);
@@ -884,7 +907,7 @@ static void home_dynamic_rebuild(const char *json)
 
 
                     }
-                    weather_y=264;
+
                 }
             }
             const lv_font_t *font = has_secondary || is_weather ? &ui_font_roboto : HOME_VALUE_FONT;
@@ -898,8 +921,7 @@ static void home_dynamic_rebuild(const char *json)
                 lv_obj_set_width(home_dynamic_values[index][1], wide ? 720 : 340);
                 snprintf(home_dynamic_entity_ids[index][1], 80, "%s", secondary->valuestring);
             }
-            if (wide || column) { column = 0; y += 132; }
-            else column = 1;
+
         }
     }
     cJSON_Delete(root);
