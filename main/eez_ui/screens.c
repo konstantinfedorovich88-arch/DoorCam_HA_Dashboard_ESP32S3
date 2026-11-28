@@ -661,7 +661,7 @@ static void cards_create(void)
         lv_obj_set_scrollable(row,false);
         cards_names[i]=home_label(row,"",20,9,&ui_font_roboto,0xf1f5f9);
         lv_obj_set_width(cards_names[i],490);
-        lv_obj_add_flag(cards_names[i],LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_clickable(cards_names[i], true);
         lv_obj_add_event_cb(cards_names[i],detail_open,LV_EVENT_CLICKED,(void *)(intptr_t)i);
         lv_label_set_long_mode(cards_names[i],LV_LABEL_LONG_DOT);
         cards_details[i]=home_label(row,"",20,43,&ui_font_roboto,0x7fc8f8);
