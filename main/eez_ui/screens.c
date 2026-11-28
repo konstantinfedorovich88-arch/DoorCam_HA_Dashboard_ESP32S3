@@ -586,6 +586,31 @@ static void detail_action(lv_event_t *e)
     lv_label_set_text(cards_status,"Есть изменения. Сохраните");
     lv_obj_set_hidden(detail_page,true);
 }
+static lv_obj_t *detail_keyboard;
+static const char *detail_ru_map[]={
+    "й","ц","у","к","е","н","г","ш","щ","з","х","ъ","\n",
+    "ф","ы","в","а","п","р","о","л","д","ж","э","\n",
+    "я","ч","с","м","и","т","ь","б","ю","ё",LV_SYMBOL_BACKSPACE,"\n",
+    " ",""
+};
+static const char *detail_ru_upper_map[]={
+    "Й","Ц","У","К","Е","Н","Г","Ш","Щ","З","Х","Ъ","\n",
+    "Ф","Ы","В","А","П","Р","О","Л","Д","Ж","Э","\n",
+    "Я","Ч","С","М","И","Т","Ь","Б","Ю","Ё",LV_SYMBOL_BACKSPACE,"\n",
+    " ",""
+};
+static const lv_buttonmatrix_ctrl_t detail_ru_ctrl[]={
+    1,1,1,1,1,1,1,1,1,1,1,1,
+    1,1,1,1,1,1,1,1,1,1,1,
+    1,1,1,1,1,1,1,1,1,1,2,
+    12
+};
+static void detail_language(lv_event_t *e)
+{
+    int mode=(int)(intptr_t)lv_event_get_user_data(e);
+    lv_keyboard_set_mode(detail_keyboard,mode==0?LV_KEYBOARD_MODE_USER_1:
+        mode==1?LV_KEYBOARD_MODE_USER_2:mode==2?LV_KEYBOARD_MODE_TEXT_LOWER:LV_KEYBOARD_MODE_SPECIAL);
+}
 static void detail_open(lv_event_t *e)
 {
     detail_index=(int)(intptr_t)lv_event_get_user_data(e);
@@ -614,11 +639,18 @@ static void detail_open(lv_event_t *e)
         lv_label_set_long_mode(detail_secondary,LV_LABEL_LONG_DOT);
         cards_button(detail_page,"Второй датчик",24,185,370,48,detail_action,1);
         cards_button(detail_page,"Убрать второй",406,185,370,48,detail_action,2);
-        lv_obj_t *kb=lv_keyboard_create(detail_page);
-        lv_obj_set_pos(kb,0,245);
-        lv_obj_set_size(kb,800,235);
-        lv_keyboard_set_textarea(kb,detail_name);
-        lv_keyboard_set_mode(kb,LV_KEYBOARD_MODE_TEXT_LOWER);
+        detail_keyboard=lv_keyboard_create(detail_page);
+        lv_obj_set_pos(detail_keyboard,0,285);
+        lv_obj_set_size(detail_keyboard,800,195);
+        lv_keyboard_set_textarea(detail_keyboard,detail_name);
+        lv_obj_set_style_text_font(detail_keyboard,&ui_font_roboto,LV_PART_ITEMS);
+        lv_keyboard_set_map(detail_keyboard,LV_KEYBOARD_MODE_USER_1,detail_ru_map,detail_ru_ctrl);
+        lv_keyboard_set_map(detail_keyboard,LV_KEYBOARD_MODE_USER_2,detail_ru_upper_map,detail_ru_ctrl);
+        cards_button(detail_page,"рус",24,239,170,40,detail_language,0);
+        cards_button(detail_page,"РУС",218,239,170,40,detail_language,1);
+        cards_button(detail_page,"EN",412,239,170,40,detail_language,2);
+        cards_button(detail_page,"123",606,239,170,40,detail_language,3);
+        lv_keyboard_set_mode(detail_keyboard,LV_KEYBOARD_MODE_USER_1);
     }
     cJSON *t=cJSON_GetObjectItemCaseSensitive(item,"title");
     const char *name=cJSON_IsString(t)?t->valuestring:"";
