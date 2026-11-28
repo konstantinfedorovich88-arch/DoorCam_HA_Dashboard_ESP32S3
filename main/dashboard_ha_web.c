@@ -4,6 +4,8 @@
 #include "esp_log.h"
 #include "nvs.h"
 #include "cJSON.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/portmacro.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -13,6 +15,14 @@ static const char *TAG = "DASH_HA_WEB";
 static httpd_handle_t s_server;
 static char s_code[13];
 static unsigned s_failures;
+static portMUX_TYPE layout_lock=portMUX_INITIALIZER_UNLOCKED;
+static char live_layout[2048];
+void dashboard_web_publish_layout(const char *json)
+{
+    portENTER_CRITICAL(&layout_lock);
+    snprintf(live_layout,sizeof(live_layout),"%s",json);
+    portEXIT_CRITICAL(&layout_lock);
+}
 
 static const char PAGE[] =
 "<!doctype html><html lang='en'><meta charset='utf-8'>"
@@ -21,7 +31,7 @@ static const char PAGE[] =
 "<style>body{font:16px system-ui;background:#142033;color:#fff;max-width:520px;margin:5vh auto;padding:20px}"
 "input,button{box-sizing:border-box;width:100%;padding:13px;margin:8px 0 18px;border-radius:8px;border:1px solid #778}"
 "button{background:#2585d0;color:white;border:0}small{color:#ccc}</style>"
-"<h2>DoorCam - Home Assistant</h2>"
+"<h2>DoorCam - Home Assistant</h2><p><a style='color:#7fc8f8' href='/dashboard'>Редактор карточек</a></p>"
 "<p>Server: http://192.168.0.215:8123</p>"
 "<form action='/ha/save' method='POST'>"
 "<label>Setup code (shown on dashboard display)</label>"
@@ -138,7 +148,9 @@ static const char EDITOR[] =
 "<h3>Выбранная карточка</h3><label>Название</label><input id='title' maxlength='63' oninput='edit()'>"
 "<label>Entity ID Home Assistant</label><input id='entity' maxlength='79' oninput='edit()' placeholder='sensor.temperature'>"
 "<label>Второй датчик (влажность)</label><input id='entity2' maxlength='79' oninput='edit()' placeholder='sensor.humidity'>"
-"<label>Размер</label><select id='size' onchange='edit()'><option value='normal'>Обычная</option><option value='wide'>Широкая</option></select>"
+"<label>Размер</label><select id='size' onchange='edit()'><option value='half'>Половина</option><option value='wide'>Широкая</option></select>"
+"<label>Колонка</label><select id='column' onchange='edit()'><option value='auto'>Авто</option><option value='left'>Слева</option><option value='right'>Справа</option></select>"
+"<div id='weather'><label><input style='width:auto' type='checkbox' id='current' onchange='edit()'> Текущая погода</label><label><input style='width:auto' type='checkbox' id='forecast' onchange='edit()'> Прогноз на 7 дней</label></div>"
 "<div class='tools'><button onclick='move(-1)'>↑ Выше</button><button onclick='move(1)'>↓ Ниже</button>"
 "<button onclick='removeCard()'>Удалить</button></div><p id='status'></p>"
 "<small>Только локальная сеть. HTTP не шифрует данные. Код настройки не сохраняется в браузере.</small>"
@@ -151,31 +163,32 @@ static const char EDITOR[] =
 "const v=document.createElement('p');v.textContent=[c.entity_id,c.entity_id_2].filter(Boolean).join(' + ')||'Выберите датчик';"
 "d.append(b,v);d.onclick=()=>{selected=i;draw()};g.append(d)});"
 "function draw(){drawGrid();const c=cards[selected];$('title').value=c?c.title:'';$('entity').value=c?c.entity_id:'';$('entity2').value=c?(c.entity_id_2||''):'';"
-"$('size').value=c?c.size:'normal'}"
+"$('size').value=c&&c.size==='wide'?'wide':'half';$('column').value=c?.column||'auto';$('current').checked=c?.show_current!==false;$('forecast').checked=c?.show_forecast!==false;$('weather').hidden=c?.entity_id!=='weather.home_assistant'}"
 "function edit(){if(selected<0)return;const c=cards[selected];c.title=$('title').value;"
-"c.entity_id=$('entity').value;c.entity_id_2=$('entity2').value;c.size=$('size').value;drawGrid()}"
+"c.entity_id=$('entity').value;c.entity_id_2=$('entity2').value;c.size=$('size').value;c.column=$('column').value;if(c.entity_id==='weather.home_assistant'){c.show_current=$('current').checked;c.show_forecast=$('forecast').checked} $('weather').hidden=c.entity_id!=='weather.home_assistant';drawGrid()}"
 "function add(){if(cards.length>=8){status('Максимум 8 карточек');return}"
 "cards.push({title:'Новая карточка',entity_id:'',entity_id_2:'',size:'normal'});selected=cards.length-1;draw()}"
 "function move(n){let j=selected+n;if(selected<0||j<0||j>=cards.length)return;"
 "[cards[selected],cards[j]]=[cards[j],cards[selected]];selected=j;draw()}"
 "function removeCard(){if(selected<0)return;cards.splice(selected,1);selected=Math.min(selected,cards.length-1);draw()}"
-"async function load(){try{let r=await fetch('/dashboard/config',{cache:'no-store'});"
+"async function load(){try{let r=await fetch('/dashboard/config',{cache:'no-store',headers:{'X-DoorCam-Code':$('code').value.trim()}});"
 "if(!r.ok)throw Error('HTTP '+r.status);let data=await r.json();cards=data.cards||[];"
 "selected=cards.length?0:-1;draw();status('Конфигурация загружена')}"
 "catch(e){status('Ошибка загрузки: '+e.message)}}"
 "async function save(){let code=$('code').value.trim();if(!/^[0-9A-Fa-f]{12}$/.test(code)){status('Введите 12-значный код с дисплея');return}"
 "try{let r=await fetch('/dashboard/config',{method:'POST',headers:{'Content-Type':'application/json','X-DoorCam-Code':code},"
 "body:JSON.stringify({cards})});let t=await r.text();status(r.ok?'Сохранено в панели':('Ошибка: '+t))}"
-"catch(e){status('Ошибка сети: '+e.message)}}load();</script></html>";
+"catch(e){status('Ошибка сети: '+e.message)}}draw();</script></html>";
 
 #define DASH_CARDS_MAX 8
 #define DASH_CONFIG_MAX 2048
-static const char *DASH_DEFAULT_CARDS =
-    "{\"cards\":[{\"title\":\"Погода\",\"entity_id\":\"\",\"size\":\"wide\"},"
-    "{\"title\":\"На улице\",\"entity_id\":\"\",\"size\":\"normal\"},"
-    "{\"title\":\"В доме\",\"entity_id\":\"\",\"size\":\"normal\"},"
-    "{\"title\":\"Влажность\",\"entity_id\":\"\",\"size\":\"normal\"}]}";
-
+static bool config_authorized(httpd_req_t *req)
+{
+    char code[16]={0};
+    return s_code[0] && httpd_req_get_hdr_value_len(req,"X-DoorCam-Code")==12 &&
+        httpd_req_get_hdr_value_str(req,"X-DoorCam-Code",code,sizeof(code))==ESP_OK &&
+        !strcmp(code,s_code);
+}
 static esp_err_t editor_get(httpd_req_t *req)
 {
     httpd_resp_set_type(req, "text/html; charset=utf-8");
@@ -185,16 +198,23 @@ static esp_err_t editor_get(httpd_req_t *req)
 
 static esp_err_t config_get(httpd_req_t *req)
 {
+    if (!config_authorized(req)) {
+        httpd_resp_set_status(req,"403 Forbidden");
+        return httpd_resp_sendstr(req,"Incorrect setup code");
+    }
     char *data = malloc(DASH_CONFIG_MAX);
     if (!data) return httpd_resp_send_500(req);
+    portENTER_CRITICAL(&layout_lock);
+    memcpy(data,live_layout,sizeof(live_layout));
+    portEXIT_CRITICAL(&layout_lock);
     nvs_handle_t nvs;
-    size_t len = DASH_CONFIG_MAX;
-    esp_err_t err = nvs_open("doorcam_cards", NVS_READONLY, &nvs);
-    if (err == ESP_OK) {
-        err = nvs_get_str(nvs, "layout", data, &len);
+    size_t len=DASH_CONFIG_MAX;
+    esp_err_t err=nvs_open("doorcam_cards",NVS_READONLY,&nvs);
+    if (err==ESP_OK) {
+        err=nvs_get_str(nvs,"override",data,&len);
         nvs_close(nvs);
     }
-    if (err != ESP_OK) snprintf(data, DASH_CONFIG_MAX, "%s", DASH_DEFAULT_CARDS);
+    if (!data[0]) snprintf(data,DASH_CONFIG_MAX,"{\"cards\":[]}");
     httpd_resp_set_type(req, "application/json; charset=utf-8");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     err = httpd_resp_sendstr(req, data);
@@ -212,13 +232,7 @@ static bool valid_card_string(const char *s, size_t max_len)
 
 static esp_err_t config_post(httpd_req_t *req)
 {
-    const char *code = httpd_req_get_hdr_value_len(req, "X-DoorCam-Code") == 12
-                       ? NULL : "";
-    char provided[16] = {0};
-    if (!code && httpd_req_get_hdr_value_str(req, "X-DoorCam-Code",
-                                             provided, sizeof(provided)) == ESP_OK)
-        code = provided;
-    if (!code || strcmp(code, s_code) != 0 || !s_code[0]) {
+    if (!config_authorized(req)) {
         httpd_resp_set_status(req, "403 Forbidden");
         return httpd_resp_sendstr(req, "Incorrect setup code");
     }
@@ -245,14 +259,14 @@ static esp_err_t config_post(httpd_req_t *req)
         cJSON *secondary = cJSON_GetObjectItemCaseSensitive(card, "entity_id_2");
         cJSON *size = cJSON_GetObjectItemCaseSensitive(card, "size");
         if (!cJSON_IsObject(card) || !cJSON_IsString(title) ||
-            !cJSON_IsString(entity) || !cJSON_IsString(size) ||
+            !cJSON_IsString(entity) || (size && !cJSON_IsString(size)) ||
             !valid_card_string(title->valuestring, 63) ||
             !valid_card_string(entity->valuestring, 79) ||
             (secondary && (!cJSON_IsString(secondary) ||
              !valid_card_string(secondary->valuestring, 79) ||
              (secondary->valuestring[0] && !strchr(secondary->valuestring, '.')))) ||
             (entity->valuestring[0] && !strchr(entity->valuestring, '.')) ||
-            (strcmp(size->valuestring, "normal") && strcmp(size->valuestring, "wide"))) {
+            (size && strcmp(size->valuestring, "normal") && strcmp(size->valuestring, "half") && strcmp(size->valuestring, "wide"))) {
             valid = false;
             break;
         }
@@ -263,11 +277,11 @@ static esp_err_t config_post(httpd_req_t *req)
         httpd_resp_set_status(req, "400 Bad Request");
         return httpd_resp_sendstr(req, "Invalid cards configuration");
     }
-    /* Store the validated JSON as-is. The layout is not yet consumed by LVGL. */
+    /* LVGL polls this override from NVS. */
     nvs_handle_t nvs;
     esp_err_t err = nvs_open("doorcam_cards", NVS_READWRITE, &nvs);
     if (err == ESP_OK) {
-        err = nvs_set_str(nvs, "layout", body);
+        err = nvs_set_str(nvs, "override", body);
         if (err == ESP_OK) err = nvs_commit(nvs);
         nvs_close(nvs);
     }
