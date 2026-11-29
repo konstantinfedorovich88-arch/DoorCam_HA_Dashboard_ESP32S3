@@ -318,8 +318,14 @@ static esp_err_t config_post(httpd_req_t *req)
     nvs_handle_t nvs;
     esp_err_t err = nvs_open("doorcam_cards", NVS_READWRITE, &nvs);
     if (err == ESP_OK) {
-        err = nvs_set_str(nvs, "override", body);
-        if (err == ESP_OK) err = nvs_commit(nvs);
+        size_t old_len=0;
+        bool same=false;
+        if(nvs_get_str(nvs,"override",NULL,&old_len)==ESP_OK&&old_len==strlen(body)+1){
+            char *old=malloc(old_len);
+            if(old){same=nvs_get_str(nvs,"override",old,&old_len)==ESP_OK&&!strcmp(old,body);free(old);}
+        }
+        if(!same){err=nvs_set_str(nvs,"override",body);if(err==ESP_OK)err=nvs_commit(nvs);}
+        else ESP_LOGI(TAG,"Layout unchanged; flash write skipped");
         nvs_close(nvs);
     }
     cJSON_Delete(root);
