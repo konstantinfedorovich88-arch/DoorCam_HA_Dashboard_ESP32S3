@@ -172,3 +172,8 @@ bool dashboard_board_touch_read(uint16_t *x, uint16_t *y)
     (void)gt911_write(0x814e, 0);
     return pressed;
 }
+
+esp_err_t dashboard_board_rgb_restart(void)
+{
+    return s_panel ? esp_lcd_rgb_panel_restart(s_panel) : ESP_ERR_INVALID_STATE;
+}
