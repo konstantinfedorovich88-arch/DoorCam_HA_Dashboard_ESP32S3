@@ -11,6 +11,7 @@
 #include "esp_system.h"
 #include "esp_chip_info.h"
 #include "esp_heap_caps.h"
+#include "esp_log.h"
 #include "esp_app_desc.h"
 #include "esp_timer.h"
 #include "esp_idf_version.h"
@@ -454,6 +455,7 @@ static const char *card_icon(cJSON *card)
 }
 
 static lv_obj_t *control_panels[HOME_DYNAMIC_MAX],*control_icons[HOME_DYNAMIC_MAX],*control_sliders[HOME_DYNAMIC_MAX];
+static int8_t control_last[HOME_DYNAMIC_MAX];
 static uint32_t control_colors[HOME_DYNAMIC_MAX][2][3];
 extern int dashboard_ha_brightness(const char *id);
 extern bool dashboard_ha_set_brightness(const char *id,int pct);
@@ -477,7 +479,7 @@ static void home_dynamic_rebuild(const char *json)
 {
     if (!home_dynamic_area) return;
     lv_obj_clean(home_dynamic_area);
-    memset(control_panels,0,sizeof(control_panels));memset(control_icons,0,sizeof(control_icons));memset(control_sliders,0,sizeof(control_sliders));
+    memset(control_last,-1,sizeof(control_last));memset(control_panels,0,sizeof(control_panels));memset(control_icons,0,sizeof(control_icons));memset(control_sliders,0,sizeof(control_sliders));
     memset(home_dynamic_values, 0, sizeof(home_dynamic_values));
     memset(weather_icons, 0, sizeof(weather_icons));
     memset(daily_labels,0,sizeof(daily_labels));
@@ -713,7 +715,15 @@ static void home_dynamic_tick(void)
         }
         if (strcmp(layout, home_layout_last)) {
             snprintf(home_layout_last, sizeof(home_layout_last), "%s", layout);
-            if (layout[0]) home_dynamic_rebuild(layout);
+            if (layout[0]) {
+                lv_mem_monitor_t m;
+                lv_mem_monitor(&m);
+                ESP_LOGI("DASH_MEM","Before rebuild: internal=%u largest=%u PSRAM=%u LVGL=%u largest=%u frag=%u%%",(unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),(unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),(unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),(unsigned)m.free_size,(unsigned)m.free_biggest_size,(unsigned)m.frag_pct);
+                home_dynamic_rebuild(layout);
+                lv_mem_monitor(&m);
+                ESP_LOGI("DASH_MEM","After rebuild: internal=%u largest=%u PSRAM=%u LVGL=%u largest=%u frag=%u%%",(unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),(unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),(unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),(unsigned)m.free_size,(unsigned)m.free_biggest_size,(unsigned)m.frag_pct);
+                ESP_LOGI("DASH_RGB","Restart request: %s",esp_err_to_name(dashboard_board_rgb_restart()));
+            }
             else lv_obj_set_hidden(home_dynamic_area, true);
         }
         if (layout[0]) {
@@ -775,13 +785,15 @@ static void home_dynamic_tick(void)
                 bool on=!strcmp(display,"on"),off=!strcmp(display,"off");
                 if(on||off){
                     unsigned k=on?1:0;
+                    if(control_last[i]!=(int)k){control_last[i]=(int8_t)k;
                     lv_obj_set_style_bg_color(control_panels[i],lv_color_hex(control_colors[i][k][0]),0);
                     lv_obj_set_style_text_color(home_dynamic_values[i][0],lv_color_hex(control_colors[i][k][1]),0);
                     if(control_icons[i])lv_obj_set_style_text_color(control_icons[i],lv_color_hex(control_colors[i][k][2]),0);
+                    }
                     display=on?"Включено":"Выключено";
                     if(control_sliders[i]&&!lv_obj_has_state(control_sliders[i],LV_STATE_PRESSED)){
                         int pct=dashboard_ha_brightness(home_dynamic_entity_ids[i][0]);
-                        if(pct>=0)lv_slider_set_value(control_sliders[i],pct,LV_ANIM_OFF);
+                        if(pct>=0&&lv_slider_get_value(control_sliders[i])!=pct)lv_slider_set_value(control_sliders[i],pct,LV_ANIM_OFF);
                     }
                 }
             }
