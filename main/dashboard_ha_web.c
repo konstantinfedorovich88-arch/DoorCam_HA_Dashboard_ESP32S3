@@ -2,7 +2,6 @@
 #include "esp_ota_ops.h"
 #include "esp_app_desc.h"
 #include "esp_system.h"
-#include "freertos/task.h"
 #include "dashboard_ha.h"
 #include "esp_http_server.h"
 #include "esp_random.h"
@@ -10,6 +9,7 @@
 #include "nvs.h"
 #include "cJSON.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "freertos/portmacro.h"
 #include <stdio.h>
 #include <string.h>
