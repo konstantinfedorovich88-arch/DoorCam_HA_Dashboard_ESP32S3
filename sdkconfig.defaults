@@ -10,3 +10,6 @@ CONFIG_LV_FONT_MONTSERRAT_22=y
 CONFIG_LV_FONT_MONTSERRAT_48=y
 # Recover RGB DMA frame alignment at VSYNC after PSRAM contention.
 CONFIG_LCD_RGB_RESTART_IN_VSYNC=y
+# Keep RGB bounce-buffer access available during flash operations.
+CONFIG_SPIRAM_XIP_FROM_PSRAM=y
+CONFIG_ESP32S3_DATA_CACHE_LINE_64B=y
