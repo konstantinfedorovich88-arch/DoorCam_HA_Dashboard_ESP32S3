@@ -1,0 +1,7 @@
+menu "DoorCam video"
+config DASH_VIDEO_URL
+    string "HTTP MJPEG stream URL"
+    default "http://192.168.0.215:1984/api/stream.mjpeg?src=doorcam_s3"
+    help
+        Local go2rtc MJPEG endpoint for a low-resolution camera stream.
+endmenu

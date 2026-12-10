@@ -1,0 +1,197 @@
+#include "dashboard_video.h"
+#include "esp_http_client.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "jpeg_decoder.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/semphr.h"
+#include <stdatomic.h>
+#include <string.h>
+#include <stdio.h>
+
+#ifndef CONFIG_DASH_VIDEO_URL
+#define CONFIG_DASH_VIDEO_URL "http://192.168.0.215:1984/api/stream.mjpeg?src=doorcam_s3"
+#endif
+#define JPEG_CAP (128 * 1024)
+#define PIXEL_CAP (640 * 480 * 2)
+static const char *TAG = "DASH_VIDEO";
+static lv_obj_t *panel, *image, *status;
+static lv_timer_t *timer;
+static SemaphoreHandle_t lock;
+static atomic_bool wanted, running;
+static uint8_t *decoded, *displayed;
+static unsigned width, height;
+static bool pending;
+static lv_image_dsc_t descriptor;
+static char message[64] = "Connecting...";
+
+static void report(const char *text)
+{
+    xSemaphoreTake(lock, portMAX_DELAY);
+    snprintf(message, sizeof(message), "%s", text);
+    xSemaphoreGive(lock);
+}
+
+static void decode(uint8_t *jpeg, unsigned len)
+{
+    esp_jpeg_image_cfg_t cfg = {
+        .indata = jpeg, .indata_size = len,
+        .outbuf = decoded, .outbuf_size = PIXEL_CAP,
+        .out_format = JPEG_IMAGE_FORMAT_RGB565,
+        .out_scale = JPEG_IMAGE_SCALE_0,
+    };
+    esp_jpeg_image_output_t info = {0};
+    if (esp_jpeg_get_image_info(&cfg, &info) != ESP_OK ||
+        !info.width || !info.height || info.width > 640 || info.height > 420 ||
+        (size_t)info.width * info.height * 2 > PIXEL_CAP) return;
+    xSemaphoreTake(lock, portMAX_DELAY);
+    if (!pending && atomic_load(&wanted)) {
+        if (esp_jpeg_decode(&cfg, &info) == ESP_OK) {
+            width = info.width;
+            height = info.height;
+            pending = true;
+            message[0] = 0;
+        }
+    }
+    xSemaphoreGive(lock);
+}
+
+static void video_task(void *arg)
+{
+    (void)arg;
+    uint8_t *jpeg = heap_caps_malloc(JPEG_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    uint8_t *chunk = heap_caps_malloc(4096, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!jpeg || !chunk) {
+        report("Not enough memory");
+        goto done;
+    }
+    while (atomic_load(&wanted)) {
+        report("Connecting...");
+        esp_http_client_config_t cfg = {
+            .url = CONFIG_DASH_VIDEO_URL, .timeout_ms = 2500, .buffer_size = 4096,
+        };
+        esp_http_client_handle_t http = esp_http_client_init(&cfg);
+        if (http) {
+            if (esp_http_client_open(http, 0) == ESP_OK) {
+                esp_http_client_fetch_headers(http);
+                if (esp_http_client_get_status_code(http) == 200) {
+                    unsigned used = 0;
+                    uint8_t prev = 0;
+                    while (atomic_load(&wanted)) {
+                        int n = esp_http_client_read(http, (char *)chunk, 4096);
+                        if (n <= 0) break;
+                        for (int i = 0; i < n && atomic_load(&wanted); ++i) {
+                            uint8_t b = chunk[i];
+                            if (!used) {
+                                if (prev == 0xff && b == 0xd8) {
+                                    jpeg[0] = 0xff; jpeg[1] = 0xd8; used = 2;
+                                }
+                            } else if (used >= JPEG_CAP) {
+                                used = 0;
+                            } else {
+                                jpeg[used++] = b;
+                                if (prev == 0xff && b == 0xd9) {
+                                    decode(jpeg, used);
+                                    used = 0;
+                                }
+                            }
+                            prev = b;
+                        }
+                    }
+                }
+                esp_http_client_close(http);
+            }
+            esp_http_client_cleanup(http);
+        }
+        if (!atomic_load(&wanted)) break;
+        report("Stream unavailable - reconnecting");
+        for (int i = 0; i < 10 && atomic_load(&wanted); ++i)
+            vTaskDelay(pdMS_TO_TICKS(100));
+    }
+done:
+    heap_caps_free(chunk);
+    heap_caps_free(jpeg);
+    atomic_store(&running, false);
+    vTaskDelete(NULL);
+}
+
+static void refresh(lv_timer_t *t)
+{
+    (void)t;
+    if (xSemaphoreTake(lock, 0) != pdTRUE) return;
+    if (pending) {
+        lv_image_cache_drop(&descriptor);
+        memcpy(displayed, decoded, (size_t)width * height * 2);
+        descriptor.header.magic = LV_IMAGE_HEADER_MAGIC;
+        descriptor.header.cf = LV_COLOR_FORMAT_RGB565;
+        descriptor.header.w = width;
+        descriptor.header.h = height;
+        descriptor.header.stride = width * 2;
+        descriptor.data_size = width * height * 2;
+        descriptor.data = displayed;
+        lv_image_set_src(image, &descriptor);
+        lv_obj_align(image, LV_ALIGN_CENTER, 0, 18);
+        lv_obj_invalidate(image);
+        pending = false;
+    }
+    lv_label_set_text(status, message);
+    xSemaphoreGive(lock);
+}
+
+bool dashboard_video_active(void) { return panel != NULL; }
+
+static void close_player(lv_event_t *event)
+{
+    (void)event;
+    atomic_store(&wanted, false);
+    if (timer) { lv_timer_delete(timer); timer = NULL; }
+    lv_obj_delete(panel);
+    panel = image = status = NULL;
+    lv_image_cache_drop(&descriptor);
+}
+
+void dashboard_video_open(lv_event_t *event)
+{
+    (void)event;
+    if (panel || atomic_load(&running)) return;
+    if (!lock) lock = xSemaphoreCreateMutex();
+    if (!lock) return;
+    if (!decoded) decoded = heap_caps_malloc(PIXEL_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!displayed) displayed = heap_caps_malloc(PIXEL_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    panel = lv_obj_create(lv_layer_top());
+    lv_obj_set_size(panel, 800, 480);
+    lv_obj_center(panel);
+    lv_obj_remove_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_bg_color(panel, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(panel, LV_OPA_COVER, 0);
+    lv_obj_set_style_pad_all(panel, 0, 0);
+    lv_obj_set_style_border_width(panel, 0, 0);
+    lv_obj_set_style_radius(panel, 0, 0);
+    lv_obj_t *back = lv_button_create(panel);
+    lv_obj_set_size(back, 100, 44);
+    lv_obj_align(back, LV_ALIGN_TOP_LEFT, 8, 8);
+    lv_obj_add_event_cb(back, close_player, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *label = lv_label_create(back);
+    lv_label_set_text(label, LV_SYMBOL_LEFT " Back");
+    lv_obj_center(label);
+    image = lv_image_create(panel);
+    status = lv_label_create(panel);
+    lv_obj_set_style_text_color(status, lv_color_white(), 0);
+    lv_obj_align(status, LV_ALIGN_TOP_MID, 30, 20);
+    if (!decoded || !displayed) {
+        lv_label_set_text(status, "Not enough PSRAM");
+        return;
+    }
+    pending = false;
+    report("Connecting...");
+    timer = lv_timer_create(refresh, 50, NULL);
+    atomic_store(&wanted, true);
+    atomic_store(&running, true);
+    if (xTaskCreatePinnedToCore(video_task, "doorcam_video", 8192, NULL, 4, NULL, 0) != pdPASS) {
+        atomic_store(&running, false);
+        atomic_store(&wanted, false);
+        report("Cannot start video task");
+    }
+    ESP_LOGI(TAG, "Player opened");
+}

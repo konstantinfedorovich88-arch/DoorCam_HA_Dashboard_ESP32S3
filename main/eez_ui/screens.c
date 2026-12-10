@@ -6,6 +6,7 @@
 #include "../dashboard_ha.h"
 #include "../dashboard_wifi.h"
 #include "../dashboard_board.h"
+#include "../dashboard_video.h"
 #include "nvs.h"
 #include "cJSON.h"
 #include "esp_system.h"
@@ -360,6 +361,7 @@ static void screen_settings_tick(void)
 
     bool person_hold = person_detected ||
         (person_last_seen != 0 && lv_tick_elaps(person_last_seen) < SCREEN_PERSON_HOLD_MS);
+    if (dashboard_video_active()) { dashboard_screen_touch_activity(); return; }
     if (person_hold || !screen_backlight_on || screen_timeout_ms == 0 || screen_mode == 2) return;
     if (lv_tick_elaps(screen_last_activity) >= screen_timeout_ms) {
         if (screen_mode == 0) {
@@ -1094,6 +1096,8 @@ void create_screen_door_cam() {
         lv_obj_set_style_text_align(home_clock_date, LV_TEXT_ALIGN_CENTER, 0);
         home_pending_button(parent_obj, 20, 348, LV_SYMBOL_POWER, "Мастер-выключатель");
         home_camera_button = home_pending_button(parent_obj, 408, 348, LV_SYMBOL_VIDEO, "Просмотр камеры");
+        lv_obj_remove_state(home_camera_button, LV_STATE_DISABLED);
+        lv_obj_add_event_cb(home_camera_button, dashboard_video_open, LV_EVENT_CLICKED, NULL);
         home_ha_status = home_label(parent_obj, "Home Assistant: --", 16, 447, &ui_font_roboto, 0xb9cbe0);
         home_wifi_status = home_label(parent_obj, "Wi-Fi: --", 540, 447, &ui_font_roboto, 0xb9cbe0);
         {
