@@ -1,8 +1,4 @@
 #include "dashboard_video.h"
-/* LVGL newer public headers declare cache invalidation in the decoder API. */
-#if __has_include("lvgl/image/lv_image_decoder.h")
-#include "lvgl/image/lv_image_decoder.h"
-#endif
 #include "esp_http_client.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -27,7 +23,6 @@ static atomic_bool wanted, running;
 static uint8_t *decoded, *displayed;
 static unsigned width, height;
 static bool pending;
-static lv_image_dsc_t descriptor;
 static char message[64] = "Connecting...";
 
 static void report(const char *text)
@@ -125,16 +120,12 @@ static void refresh(lv_timer_t *t)
     (void)t;
     if (xSemaphoreTake(lock, 0) != pdTRUE) return;
     if (pending) {
-        lv_image_cache_drop(&descriptor);
-        memcpy(displayed, decoded, (size_t)width * height * 2);
-        descriptor.header.magic = LV_IMAGE_HEADER_MAGIC;
-        descriptor.header.cf = LV_COLOR_FORMAT_RGB565;
-        descriptor.header.w = width;
-        descriptor.header.h = height;
-        descriptor.header.stride = width * 2;
-        descriptor.data_size = width * height * 2;
-        descriptor.data = displayed;
-        lv_image_set_src(image, &descriptor);
+        uint32_t stride = lv_draw_buf_width_to_stride(width, LV_COLOR_FORMAT_RGB565);
+        if ((size_t)stride * height <= PIXEL_CAP) {
+            for (unsigned y = 0; y < height; ++y)
+                memcpy(displayed + y * stride, decoded + y * width * 2, width * 2);
+            lv_canvas_set_buffer(image, displayed, width, height, LV_COLOR_FORMAT_RGB565);
+        }
         lv_obj_align(image, LV_ALIGN_CENTER, 0, 18);
         lv_obj_invalidate(image);
         pending = false;
@@ -152,7 +143,6 @@ static void close_player(lv_event_t *event)
     if (timer) { lv_timer_delete(timer); timer = NULL; }
     lv_obj_delete(panel);
     panel = image = status = NULL;
-    lv_image_cache_drop(&descriptor);
 }
 
 void dashboard_video_open(lv_event_t *event)
@@ -162,7 +152,7 @@ void dashboard_video_open(lv_event_t *event)
     if (!lock) lock = xSemaphoreCreateMutex();
     if (!lock) return;
     if (!decoded) decoded = heap_caps_malloc(PIXEL_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!displayed) displayed = heap_caps_malloc(PIXEL_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!displayed) displayed = heap_caps_aligned_alloc(64, PIXEL_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     panel = lv_obj_create(lv_layer_top());
     lv_obj_set_size(panel, 800, 480);
     lv_obj_center(panel);
@@ -179,7 +169,7 @@ void dashboard_video_open(lv_event_t *event)
     lv_obj_t *label = lv_label_create(back);
     lv_label_set_text(label, LV_SYMBOL_LEFT " Back");
     lv_obj_center(label);
-    image = lv_image_create(panel);
+    image = lv_canvas_create(panel);
     status = lv_label_create(panel);
     lv_obj_set_style_text_color(status, lv_color_white(), 0);
     lv_obj_align(status, LV_ALIGN_TOP_MID, 30, 20);
