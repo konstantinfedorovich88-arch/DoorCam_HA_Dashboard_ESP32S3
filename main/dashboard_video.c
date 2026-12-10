@@ -1,4 +1,8 @@
 #include "dashboard_video.h"
+/* LVGL newer public headers declare cache invalidation in the decoder API. */
+#if __has_include("lvgl/image/lv_image_decoder.h")
+#include "lvgl/image/lv_image_decoder.h"
+#endif
 #include "esp_http_client.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -162,7 +166,7 @@ void dashboard_video_open(lv_event_t *event)
     panel = lv_obj_create(lv_layer_top());
     lv_obj_set_size(panel, 800, 480);
     lv_obj_center(panel);
-    lv_obj_remove_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scrollable(panel, false);
     lv_obj_set_style_bg_color(panel, lv_color_hex(0x000000), 0);
     lv_obj_set_style_bg_opa(panel, LV_OPA_COVER, 0);
     lv_obj_set_style_pad_all(panel, 0, 0);
