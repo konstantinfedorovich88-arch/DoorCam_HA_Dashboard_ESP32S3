@@ -1,4 +1,5 @@
 #include "dashboard_video.h"
+#include "dashboard_wifi.h"
 #include "esp_http_client.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -66,13 +67,28 @@ static void video_task(void *arg)
         goto done;
     }
     while (atomic_load(&wanted)) {
+        dash_wifi_snapshot_t wifi;
+        dash_wifi_snapshot(&wifi);
+        if (!wifi.connected || !wifi.ip[0]) {
+            report("Waiting for Wi-Fi IPv4");
+            ESP_LOGW(TAG, "No Wi-Fi IPv4: %s", wifi.status);
+            vTaskDelay(pdMS_TO_TICKS(1000));
+            continue;
+        }
+        if (wifi.scanning) {
+            report("Waiting for Wi-Fi scan");
+            vTaskDelay(pdMS_TO_TICKS(500));
+            continue;
+        }
+        ESP_LOGI(TAG, "HTTP connect attempt from STA %s", wifi.ip);
         report("Connecting...");
         esp_http_client_config_t cfg = {
             .url = CONFIG_DASH_VIDEO_URL, .timeout_ms = 2500, .buffer_size = 4096,
         };
         esp_http_client_handle_t http = esp_http_client_init(&cfg);
         if (http) {
-            if (esp_http_client_open(http, 0) == ESP_OK) {
+            esp_err_t open_err = esp_http_client_open(http, 0);
+            if (open_err == ESP_OK) {
                 esp_http_client_fetch_headers(http);
                 if (esp_http_client_get_status_code(http) == 200) {
                     unsigned used = 0;
@@ -100,6 +116,8 @@ static void video_task(void *arg)
                     }
                 }
                 esp_http_client_close(http);
+            } else {
+                ESP_LOGW(TAG, "HTTP open failed: %s", esp_err_to_name(open_err));
             }
             esp_http_client_cleanup(http);
         }

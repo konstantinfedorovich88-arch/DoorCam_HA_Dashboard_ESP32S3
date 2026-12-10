@@ -66,6 +66,8 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
             if (s_want_connect) esp_wifi_connect();
         }
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
+        esp_err_t ps_err = esp_wifi_set_ps(WIFI_PS_NONE);
+        ESP_LOGI(TAG, "Wi-Fi power save disabled: %s", esp_err_to_name(ps_err));
         if (s_want_connect) esp_wifi_connect();
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_CONNECTED) {
         ESP_LOGI(TAG, "STA associated; waiting for DHCP IPv4 address");
@@ -105,6 +107,11 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         }
     } else if (base == IP_EVENT && id == IP_EVENT_STA_LOST_IP) {
         ESP_LOGW(TAG, "IPv4 address lost");
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        s_state.connected = false;
+        s_state.ip[0] = 0;
+        set_status("Waiting for IPv4");
+        xSemaphoreGive(s_lock);
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *evt = (ip_event_got_ip_t *)data;
         xSemaphoreTake(s_lock, portMAX_DELAY);
@@ -113,7 +120,11 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         snprintf(s_state.ip, sizeof(s_state.ip), IPSTR, IP2STR(&evt->ip_info.ip));
         set_status("Connected");
         xSemaphoreGive(s_lock);
-        ESP_LOGI(TAG, "Connected, IP: " IPSTR, IP2STR(&evt->ip_info.ip));
+        ESP_LOGI(TAG, "Connected, IP: " IPSTR " mask: " IPSTR " gateway: " IPSTR,
+                 IP2STR(&evt->ip_info.ip), IP2STR(&evt->ip_info.netmask), IP2STR(&evt->ip_info.gw));
+        wifi_ap_record_t ap = {0};
+        if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK)
+            ESP_LOGI(TAG, "Associated AP: RSSI=%d dBm channel=%u", (int)ap.rssi, (unsigned)ap.primary);
     }
 }
 
@@ -141,6 +152,7 @@ esp_err_t dash_wifi_init(void)
     if ((err = esp_wifi_set_storage(WIFI_STORAGE_FLASH)) != ESP_OK) return err;
     if ((err = esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_event, NULL)) != ESP_OK) return err;
     if ((err = esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_event, NULL)) != ESP_OK) return err;
+    if ((err = esp_event_handler_register(IP_EVENT, IP_EVENT_STA_LOST_IP, wifi_event, NULL)) != ESP_OK) return err;
     if ((err = esp_wifi_set_mode(WIFI_MODE_STA)) != ESP_OK) return err;
     wifi_config_t saved = {0};
     if (esp_wifi_get_config(WIFI_IF_STA, &saved) == ESP_OK && saved.sta.ssid[0]) {
