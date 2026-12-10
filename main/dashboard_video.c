@@ -148,9 +148,10 @@ static void close_player(lv_event_t *event)
 void dashboard_video_open(lv_event_t *event)
 {
     (void)event;
+    ESP_LOGI(TAG, "Open requested: panel=%d running=%d", panel != NULL, atomic_load(&running));
     if (panel || atomic_load(&running)) return;
     if (!lock) lock = xSemaphoreCreateMutex();
-    if (!lock) return;
+    if (!lock) { ESP_LOGE(TAG, "Cannot allocate player mutex"); return; }
     if (!decoded) decoded = heap_caps_malloc(PIXEL_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!displayed) displayed = heap_caps_aligned_alloc(64, PIXEL_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     panel = lv_obj_create(lv_layer_top());
@@ -174,6 +175,7 @@ void dashboard_video_open(lv_event_t *event)
     lv_obj_set_style_text_color(status, lv_color_white(), 0);
     lv_obj_align(status, LV_ALIGN_TOP_MID, 30, 20);
     if (!decoded || !displayed) {
+        ESP_LOGE(TAG, "Cannot allocate RGB565 buffers");
         lv_label_set_text(status, "Not enough PSRAM");
         return;
     }

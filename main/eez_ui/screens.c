@@ -1012,7 +1012,18 @@ static lv_obj_t *home_label(lv_obj_t *parent, const char *value, int x, int y, c
     return o;
 }
 
-static lv_obj_t *home_pending_button(lv_obj_t *parent, int x, int y, const char *symbol, const char *title)
+static void camera_button_event(lv_event_t *e)
+{
+    lv_event_code_t code = lv_event_get_code(e);
+    if (code == LV_EVENT_PRESSED) ESP_LOGI("DASH_VIDEO", "Camera button pressed");
+    if (code == LV_EVENT_RELEASED) ESP_LOGI("DASH_VIDEO", "Camera button released");
+    if (code == LV_EVENT_CLICKED) {
+        ESP_LOGI("DASH_VIDEO", "Camera button clicked");
+        dashboard_video_open(e);
+    }
+}
+
+static lv_obj_t *home_pending_button(lv_obj_t *parent, int x, int y, const char *symbol, const char *title, bool enabled)
 {
     lv_obj_t *b = lv_button_create(parent);
     lv_obj_set_pos(b, x, y);
@@ -1030,7 +1041,11 @@ static lv_obj_t *home_pending_button(lv_obj_t *parent, int x, int y, const char 
     lv_obj_t *label = home_label(b, title, 0, 0, &ui_font_roboto, 0xb9cbe0);
     lv_obj_align(label, LV_ALIGN_BOTTOM_MID, 0, -14);
     /* Controls remain disabled until their actual services are connected. */
-    lv_obj_add_state(b, LV_STATE_DISABLED);
+    lv_obj_set_clickable(icon, false);
+    lv_obj_set_clickable(label, false);
+    lv_obj_set_scrollable(b, false);
+    if (!enabled) lv_obj_add_state(b, LV_STATE_DISABLED);
+    else lv_obj_set_clickable(b, true);
     return b;
 }
 
@@ -1094,10 +1109,11 @@ void create_screen_door_cam() {
         lv_obj_align(home_clock_date, LV_ALIGN_CENTER, 0, 0);
         lv_obj_set_style_text_align(home_clock_time, LV_TEXT_ALIGN_CENTER, 0);
         lv_obj_set_style_text_align(home_clock_date, LV_TEXT_ALIGN_CENTER, 0);
-        home_pending_button(parent_obj, 20, 348, LV_SYMBOL_POWER, "Мастер-выключатель");
-        home_camera_button = home_pending_button(parent_obj, 408, 348, LV_SYMBOL_VIDEO, "Просмотр камеры");
-        lv_obj_remove_state(home_camera_button, LV_STATE_DISABLED);
-        lv_obj_add_event_cb(home_camera_button, dashboard_video_open, LV_EVENT_CLICKED, NULL);
+        home_pending_button(parent_obj, 20, 348, LV_SYMBOL_POWER, "Мастер-выключатель", false);
+        home_camera_button = home_pending_button(parent_obj, 408, 348, LV_SYMBOL_VIDEO, "Просмотр камеры", true);
+        lv_obj_add_event_cb(home_camera_button, camera_button_event, LV_EVENT_ALL, NULL);
+        lv_obj_set_style_bg_color(home_camera_button, lv_color_hex(0x405c7a), LV_STATE_PRESSED);
+        ESP_LOGI("DASH_VIDEO", "Camera button ready");
         home_ha_status = home_label(parent_obj, "Home Assistant: --", 16, 447, &ui_font_roboto, 0xb9cbe0);
         home_wifi_status = home_label(parent_obj, "Wi-Fi: --", 540, 447, &ui_font_roboto, 0xb9cbe0);
         {
