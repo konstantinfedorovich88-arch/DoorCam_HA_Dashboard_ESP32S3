@@ -2,7 +2,7 @@
 
 Initial isolated transport test; no changes to production firmware yet.
 
-P4 = USB host, S3 = CDC ACM device. Use native USB OTG, not USB-UART.
+S3 = USB host, P4 = CDC ACM device. Both boards are powered separately from a common regulated 5 V supply via their штатный Type-C power/debug ports. Use the S3 native USB Type-C and P4 native USB 4PIN for data. Keep the inter-board VBUS conductor disconnected until host VBUS sensing and board power paths are verified. Do not assume a three-wire link is USB compliant. Preserve UART debug ports. Use native USB OTG, not USB-UART.
 Do not connect until board VBUS source, current limit and reverse-current protection are verified. Separate supplies must not be tied together through VBUS. Confirm common ground and device VBUS sensing per schematic.
 
 Wire format (byte stream, little endian):
