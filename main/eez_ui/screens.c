@@ -229,9 +229,11 @@ static lv_obj_t *screen_timeout_label;
 static uint32_t screen_last_activity;
 static uint32_t screen_timeout_ms = 60000;
 static bool screen_backlight_on = true;
-static lv_obj_t *idle_overlay, *idle_time, *idle_date, *idle_climate;
+static lv_obj_t *idle_overlay, *idle_time, *idle_date;
+static uint32_t idle_duration_ms = 20000;
+static uint32_t idle_started;
+static lv_obj_t *idle_duration_label;
 static bool idle_requested;
-static lv_obj_t *idle_sensor_title[2], *idle_sensor_temp[2], *idle_sensor_hum[2];
 static uint32_t screen_mode = 0; /* 0 clock, 1 backlight off, 2 always on */
 static lv_obj_t *screen_mode_label;
 
@@ -251,6 +253,7 @@ static void screen_settings_save(void)
     if (nvs_open("doorcam_screen", NVS_READWRITE, &h) == ESP_OK) {
         nvs_set_u32(h, "timeout_ms", screen_timeout_ms);
         nvs_set_u32(h, "mode", screen_mode);
+        nvs_set_u32(h, "idle_ms", idle_duration_ms);
         nvs_commit(h);
         nvs_close(h);
     }
@@ -265,6 +268,8 @@ static void screen_settings_load(void)
             (value == 0 || value == 30000 || value == 60000 || value == 300000))
             screen_timeout_ms = value;
         if (nvs_get_u32(h, "mode", &value) == ESP_OK && value <= 2) screen_mode = value;
+        if (nvs_get_u32(h, "idle_ms", &value) == ESP_OK &&
+            (value == 10000 || value == 20000 || value == 30000)) idle_duration_ms = value;
         nvs_close(h);
     }
     screen_last_activity = lv_tick_get();
@@ -286,6 +291,23 @@ static void screen_timeout_cycle(lv_event_t *e)
         screen_timeout_ms == 30000 ? 60000 :
         screen_timeout_ms == 60000 ? 300000 : 0;
     screen_timeout_update_label();
+    screen_settings_save();
+    dashboard_screen_touch_activity();
+}
+
+static void idle_duration_update_label(void)
+{
+    if (idle_duration_label)
+        lv_label_set_text(idle_duration_label, idle_duration_ms == 10000 ? "10 секунд" :
+            idle_duration_ms == 20000 ? "20 секунд" : "30 секунд");
+}
+
+static void idle_duration_cycle(lv_event_t *e)
+{
+    (void)e;
+    idle_duration_ms = idle_duration_ms == 10000 ? 20000 :
+        idle_duration_ms == 20000 ? 30000 : 10000;
+    idle_duration_update_label();
     screen_settings_save();
     dashboard_screen_touch_activity();
 }
@@ -340,7 +362,15 @@ static void screen_settings_tick(void)
         (person_last_seen != 0 && lv_tick_elaps(person_last_seen) < SCREEN_PERSON_HOLD_MS);
     if (person_hold || !screen_backlight_on || screen_timeout_ms == 0 || screen_mode == 2) return;
     if (lv_tick_elaps(screen_last_activity) >= screen_timeout_ms) {
-        if (screen_mode == 0) idle_requested = true;
+        if (screen_mode == 0) {
+            if (!idle_requested) {
+                idle_requested = true;
+                idle_started = now;
+            } else if (lv_tick_elaps(idle_started) >= idle_duration_ms) {
+                if (dashboard_board_backlight_set(false) == ESP_OK)
+                    screen_backlight_on = false;
+            }
+        }
         else if (dashboard_board_backlight_set(false) == ESP_OK)
             screen_backlight_on = false;
     }
@@ -1169,7 +1199,7 @@ void create_screen_door_cam() {
             lv_obj_center(screen_back_text);
             lv_obj_t *screen_title = home_label(settings_screen_page, "Экран", 0, 0, &ui_font_roboto, 0x3cffde);
             lv_obj_align(screen_title, LV_ALIGN_TOP_MID, 0, 12);
-            home_label(settings_screen_page, "Отключение подсветки", 12, 75, &ui_font_roboto, 0xffffff);
+            home_label(settings_screen_page, "Время до ожидания", 12, 75, &ui_font_roboto, 0xffffff);
             lv_obj_t *timeout_btn = lv_button_create(settings_screen_page);
             lv_obj_set_pos(timeout_btn, 12, 114);
             lv_obj_set_size(timeout_btn, 410, 55);
@@ -1180,16 +1210,25 @@ void create_screen_door_cam() {
             lv_obj_center(screen_timeout_label);
             screen_timeout_update_label();
             lv_obj_t *mode_btn = lv_button_create(settings_screen_page);
-            lv_obj_set_pos(mode_btn, 12, 235);
+            lv_obj_set_pos(mode_btn, 12, 305);
             lv_obj_set_size(mode_btn, 240, 40);
             screen_mode_label = home_label(mode_btn, screen_mode == 0 ? "Заставка" : screen_mode == 1 ? "Отключение" : "Всегда включён", 0, 0, &ui_font_roboto, 0xffffff);
             lv_obj_center(screen_mode_label);
             lv_obj_add_event_cb(mode_btn, screen_mode_cycle, LV_EVENT_CLICKED, NULL);
+            home_label(settings_screen_page, "Длительность заставки", 12, 180, &ui_font_roboto, 0xffffff);
+            lv_obj_t *idle_btn = lv_button_create(settings_screen_page);
+            lv_obj_set_pos(idle_btn, 12, 215);
+            lv_obj_set_size(idle_btn, 410, 48);
+            lv_obj_set_style_bg_color(idle_btn, lv_color_hex(0x24354b), 0);
+            lv_obj_add_event_cb(idle_btn, idle_duration_cycle, LV_EVENT_CLICKED, NULL);
+            idle_duration_label = home_label(idle_btn, "", 0, 0, &ui_font_roboto, 0x3cffde);
+            lv_obj_center(idle_duration_label);
+            idle_duration_update_label();
             lv_obj_t *screen_note = home_label(settings_screen_page,
-                "Касание включает подсветку снова.", 12, 202, &ui_font_roboto, 0xb9cbe0);
+                "Касание включает подсветку снова.", 12, 360, &ui_font_roboto, 0xb9cbe0);
             lv_obj_set_width(screen_note, 410);
             lv_label_set_long_mode(screen_note, LV_LABEL_LONG_WRAP);
-            home_label(settings_screen_page, "Яркость: аппаратная проверка PWM", 12, 275, &ui_font_roboto, 0x94a9c2);
+            home_label(settings_screen_page, "Режим ожидания", 12, 275, &ui_font_roboto, 0xffffff);
 
             /* Audio preferences are persisted now; codec/I2S wiring will be
              * connected separately once the audio hardware is selected. */
@@ -1467,48 +1506,30 @@ void tick_screen_door_cam() {
         lv_obj_set_size(idle_overlay, 800, 480);
         lv_obj_center(idle_overlay);
         lv_obj_set_scrollable(idle_overlay, false);
-        lv_obj_set_style_bg_color(idle_overlay, lv_color_hex(0x080e17), 0);
+        lv_obj_set_style_bg_color(idle_overlay, lv_color_hex(0x000000), 0);
         lv_obj_set_style_bg_opa(idle_overlay, LV_OPA_COVER, 0);
         lv_obj_set_style_border_width(idle_overlay, 0, 0);
         lv_obj_set_style_radius(idle_overlay, 0, 0);
-        idle_time = home_label(idle_overlay, "--:--", 0, 0, HOME_CLOCK_FONT, 0xb9dfd5);
-        lv_obj_align(idle_time, LV_ALIGN_CENTER, 0, -145);
-
-        idle_date = home_label(idle_overlay, "", 0, 0, &ui_font_roboto, 0xb9cbe0);
-        lv_obj_align(idle_date, LV_ALIGN_CENTER, 0, -75);
-        for (unsigned k=0;k<2;k++) {
-            int x=90+k*350;
-            idle_sensor_title[k]=home_label(idle_overlay,"--",x,245,&ui_font_roboto,0xb9cbe0);
-            idle_sensor_temp[k]=home_label(idle_overlay,"--",x,280,HOME_CLOCK_FONT,0xf1f5f9);
-            idle_sensor_hum[k]=home_label(idle_overlay,"--",x,345,&ui_font_roboto,0x7fc8f8);
-        }
-        idle_climate = home_label(idle_overlay, "Коснитесь экрана для выхода", 0, 0, &ui_font_roboto, 0x94a3b8);
-        lv_obj_align(idle_climate, LV_ALIGN_BOTTOM_MID, 0, -20);
+        idle_time = home_label(idle_overlay, "--:--", 0, 0, HOME_CLOCK_FONT, 0xffffff);
+        lv_obj_align(idle_time, LV_ALIGN_CENTER, 0, -40);
+        idle_date = home_label(idle_overlay, "", 0, 0, &ui_font_roboto, 0xffffff);
+        lv_obj_align(idle_date, LV_ALIGN_CENTER, 0, 35);
     }
     if (idle_overlay && !idle_requested) {
         lv_obj_delete(idle_overlay);
-        idle_overlay = idle_time = idle_date = idle_climate = NULL;
+        idle_overlay = idle_time = idle_date = NULL;
     }
-    if (idle_overlay) {
-        const char *clock_text = lv_label_get_text(home_clock_time);
-        const char *date_text = lv_label_get_text(home_clock_date);
-        if (strcmp(lv_label_get_text(idle_time), clock_text)) lv_label_set_text(idle_time, clock_text);
-        if (strcmp(lv_label_get_text(idle_date), date_text)) lv_label_set_text(idle_date, date_text);
-        unsigned k=0;
-        for (unsigned i=0;i<home_dynamic_count && k<2;i++) {
-            if (weather_icons[i] || !home_dynamic_values[i][0] || !home_dynamic_values[i][1]) continue;
-            const char *title=home_dynamic_titles[i];
-            const char *temp=lv_label_get_text(home_dynamic_values[i][0]);
-            const char *hum=lv_label_get_text(home_dynamic_values[i][1]);
-            if (strcmp(lv_label_get_text(idle_sensor_title[k]),title)) lv_label_set_text(idle_sensor_title[k],title);
-            if (strcmp(lv_label_get_text(idle_sensor_temp[k]),temp)) lv_label_set_text(idle_sensor_temp[k],temp);
-            if (strcmp(lv_label_get_text(idle_sensor_hum[k]),hum)) lv_label_set_text(idle_sensor_hum[k],hum);
-            k++;
-        }
-        for (;k<2;k++) {
-            if (strcmp(lv_label_get_text(idle_sensor_title[k]),"--")) lv_label_set_text(idle_sensor_title[k],"--");
-            if (strcmp(lv_label_get_text(idle_sensor_temp[k]),"--")) lv_label_set_text(idle_sensor_temp[k],"--");
-            if (strcmp(lv_label_get_text(idle_sensor_hum[k]),"--")) lv_label_set_text(idle_sensor_hum[k],"--");
+    if (idle_overlay && screen_backlight_on) {
+        time_t idle_now = time(NULL);
+        struct tm idle_local;
+        if (idle_now >= 1704067200 && localtime_r(&idle_now, &idle_local)) {
+            static const char *idle_months[] = {"января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"};
+            char clock[16], date[64];
+            snprintf(clock, sizeof(clock), "%02d:%02d", idle_local.tm_hour, idle_local.tm_min);
+            snprintf(date, sizeof(date), "%d %s %d", idle_local.tm_mday,
+                     idle_months[idle_local.tm_mon], idle_local.tm_year + 1900);
+            if (strcmp(lv_label_get_text(idle_time), clock)) lv_label_set_text(idle_time, clock);
+            if (strcmp(lv_label_get_text(idle_date), date)) lv_label_set_text(idle_date, date);
         }
     }
     static time_t last_minute = -1;
