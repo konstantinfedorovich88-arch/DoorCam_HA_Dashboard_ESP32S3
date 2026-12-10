@@ -1,5 +1,11 @@
 #include "dashboard_video.h"
 #include "dashboard_wifi.h"
+#include "sdkconfig.h"
+#include "lwip/sockets.h"
+#include "lwip/inet.h"
+#include <fcntl.h>
+#include <errno.h>
+#include <unistd.h>
 #include "esp_http_client.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -57,6 +63,39 @@ static void decode(uint8_t *jpeg, unsigned len)
     xSemaphoreGive(lock);
 }
 
+/* Compare new TCP connections independently of esp_http_client.
+ * Nonblocking connect keeps the worker bounded even on a filtered port. */
+static void tcp_probe(const char *host, unsigned port)
+{
+    int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (fd < 0) { ESP_LOGW(TAG, "TCP probe socket: errno=%d", errno); return; }
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    if (inet_pton(AF_INET, host, &addr.sin_addr) != 1 ||
+        fcntl(fd, F_SETFL, O_NONBLOCK) < 0) {
+        ESP_LOGW(TAG, "TCP probe setup failed: errno=%d", errno);
+        close(fd);
+        return;
+    }
+    int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+    int error = rc == 0 ? 0 : errno;
+    if (rc < 0 && error == EINPROGRESS) {
+        fd_set writes;
+        FD_ZERO(&writes);
+        FD_SET(fd, &writes);
+        struct timeval timeout = { .tv_sec = 5 };
+        rc = select(fd + 1, NULL, &writes, NULL, &timeout);
+        if (rc > 0) {
+            socklen_t len = sizeof(error);
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) < 0)
+                error = errno;
+        } else error = rc == 0 ? ETIMEDOUT : errno;
+    }
+    ESP_LOGI(TAG, "TCP probe %s:%u: errno=%d (%s)", host, port, error, strerror(error));
+    close(fd);
+}
+
 static void video_task(void *arg)
 {
     (void)arg;
@@ -66,6 +105,7 @@ static void video_task(void *arg)
         report("Not enough memory");
         goto done;
     }
+    bool probed = false;
     while (atomic_load(&wanted)) {
         dash_wifi_snapshot_t wifi;
         dash_wifi_snapshot(&wifi);
@@ -80,10 +120,17 @@ static void video_task(void *arg)
             vTaskDelay(pdMS_TO_TICKS(500));
             continue;
         }
+        if (!probed) {
+            probed = true;
+            ESP_LOGI(TAG, "Configured video URL: %s", CONFIG_DASH_VIDEO_URL);
+            tcp_probe("192.168.0.215", 8123);
+            if (atomic_load(&wanted)) tcp_probe("192.168.0.215", 1984);
+        }
+        if (!atomic_load(&wanted)) break;
         ESP_LOGI(TAG, "HTTP connect attempt from STA %s", wifi.ip);
         report("Connecting...");
         esp_http_client_config_t cfg = {
-            .url = CONFIG_DASH_VIDEO_URL, .timeout_ms = 2500, .buffer_size = 4096,
+            .url = CONFIG_DASH_VIDEO_URL, .timeout_ms = 5000, .buffer_size = 4096,
         };
         esp_http_client_handle_t http = esp_http_client_init(&cfg);
         if (http) {
