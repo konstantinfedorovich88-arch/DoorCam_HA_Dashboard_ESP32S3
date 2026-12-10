@@ -189,7 +189,7 @@ static void save_entity(const char *id, const char *state, const char *friendly,
         strncmp(id,"sensor.",7) && strncmp(id,"binary_sensor.",14) &&
         strncmp(id,"climate.",8) && strncmp(id,"weather.",8)) return;
     xSemaphoreTake(s_mutex,portMAX_DELAY);
-    if (!strcmp(id,"binary_sensor.doorcam_chelovek")) {
+    if (!strcmp(id,"binary_sensor.doorcam_person_occupancy")) {
         bool detected=!strcmp(state,"on");
         if (detected!=s_person_detected)
             ESP_LOGI(TAG,"DoorCam person: %s",state);
