@@ -35,6 +35,7 @@ static uint8_t *latest_jpeg;
 static unsigned latest_len;
 static atomic_bool decoder_running;
 static atomic_uint received, replaced, decoded_count, shown, decode_us, copy_us, decode_errors;
+static uint32_t perf_last;
 static char message[64] = "Connecting...";
 
 static void report(const char *text)
@@ -132,22 +133,32 @@ static void decoder_task(void *arg)
 static void video_task(void *arg)
 {
     (void)arg;
+    ESP_LOGI(TAG, "RX worker started: internal=%u largest=%u PSRAM=%u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
     uint8_t *jpeg = heap_caps_malloc(JPEG_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     uint8_t *chunk = heap_caps_malloc(4096, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     uint8_t *decoder_buffer = heap_caps_malloc(JPEG_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     latest_jpeg = heap_caps_malloc(JPEG_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     latest_len = 0;
-    if (!jpeg || !chunk || !decoder_buffer || !latest_jpeg) {
-        report("Not enough memory");
+    if (!jpeg || !chunk) {
+        ESP_LOGE(TAG, "RX buffers failed: jpeg=%p chunk=%p", jpeg, chunk);
+        report("Not enough RX memory");
         goto done;
     }
-    atomic_store(&decoder_running, true);
-    if (xTaskCreatePinnedToCore(decoder_task, "video_decode", 4096, decoder_buffer, 3, NULL, 0) != pdPASS) {
-        atomic_store(&decoder_running, false);
-        report("Cannot start JPEG decoder");
-        goto done;
+    bool async_decode = false;
+    if (decoder_buffer && latest_jpeg) {
+        atomic_store(&decoder_running, true);
+        if (xTaskCreatePinnedToCore(decoder_task, "video_decode", 8192, decoder_buffer, 3, NULL, 0) == pdPASS) {
+            decoder_buffer = NULL;
+            async_decode = true;
+        } else atomic_store(&decoder_running, false);
     }
-    decoder_buffer = NULL; /* ownership transferred */
+    if (!async_decode) {
+        ESP_LOGW(TAG, "Decoder task unavailable: internal=%u largest=%u; using inline decode", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+        heap_caps_free(decoder_buffer);
+        heap_caps_free(latest_jpeg);
+        decoder_buffer = latest_jpeg = NULL;
+    }
+    ESP_LOGI(TAG, "Decode mode: %s", async_decode ? "latest-frame mailbox" : "inline fallback");
     bool probed = false;
     while (atomic_load(&wanted)) {
         dash_wifi_snapshot_t wifi;
@@ -180,6 +191,7 @@ static void video_task(void *arg)
             esp_err_t open_err = esp_http_client_open(http, 0);
             if (open_err == ESP_OK) {
                 esp_http_client_fetch_headers(http);
+                ESP_LOGI(TAG, "HTTP status=%d", esp_http_client_get_status_code(http));
                 if (esp_http_client_get_status_code(http) == 200) {
                     unsigned used = 0;
                     uint8_t prev = 0;
@@ -197,13 +209,23 @@ static void video_task(void *arg)
                             } else {
                                 jpeg[used++] = b;
                                 if (prev == 0xff && b == 0xd9) {
+                                    atomic_fetch_add(&received, 1);
+                                    if (!async_decode) {
+                                        xSemaphoreTake(lock, portMAX_DELAY);
+                                        bool ready = !pending;
+                                        xSemaphoreGive(lock);
+                                        if (ready) decode(jpeg, used);
+                                        else atomic_fetch_add(&replaced, 1);
+                                        used = 0;
+                                        prev = b;
+                                        continue;
+                                    }
                                     xSemaphoreTake(lock, portMAX_DELAY);
                                     if (latest_len) atomic_fetch_add(&replaced, 1);
                                     uint8_t *old = latest_jpeg;
                                     latest_jpeg = jpeg;
                                     jpeg = old;
                                     latest_len = used;
-                                    atomic_fetch_add(&received, 1);
                                     xSemaphoreGive(lock);
                                     used = 0;
                                 }
@@ -255,11 +277,10 @@ static void refresh(lv_timer_t *t)
     }
     if (strcmp(lv_label_get_text(status), message) != 0) lv_label_set_text(status, message);
     xSemaphoreGive(lock);
-    static uint32_t last;
     uint32_t now = lv_tick_get();
-    uint32_t elapsed = now - last;
+    uint32_t elapsed = now - perf_last;
     if (elapsed >= 10000) {
-        last = now;
+        perf_last = now;
         unsigned rx = atomic_exchange(&received, 0), drop = atomic_exchange(&replaced, 0);
         unsigned dec = atomic_exchange(&decoded_count, 0), out = atomic_exchange(&shown, 0);
         unsigned du = atomic_exchange(&decode_us, 0), cu = atomic_exchange(&copy_us, 0);
@@ -316,12 +337,17 @@ void dashboard_video_open(lv_event_t *event)
     }
     pending = false;
     report("Connecting...");
+    perf_last = lv_tick_get();
+    atomic_store(&received, 0); atomic_store(&replaced, 0);
+    atomic_store(&decoded_count, 0); atomic_store(&shown, 0);
+    atomic_store(&decode_us, 0); atomic_store(&copy_us, 0); atomic_store(&decode_errors, 0);
     timer = lv_timer_create(refresh, 10, NULL);
     atomic_store(&wanted, true);
     atomic_store(&running, true);
     if (xTaskCreatePinnedToCore(video_task, "doorcam_video", 8192, NULL, 4, NULL, 0) != pdPASS) {
         atomic_store(&running, false);
         atomic_store(&wanted, false);
+        ESP_LOGE(TAG, "RX task creation failed: internal=%u largest=%u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
         report("Cannot start video task");
     }
     ESP_LOGI(TAG, "Player opened");
