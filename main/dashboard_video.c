@@ -1,5 +1,6 @@
 #include "dashboard_video.h"
 #include "dashboard_wifi.h"
+#include "dashboard_board.h"
 #include "sdkconfig.h"
 #include "lwip/sockets.h"
 #include "lwip/inet.h"
@@ -37,6 +38,10 @@ static atomic_bool rx_finished;
 static uint8_t *decoded, *displayed;
 static unsigned width, height;
 static unsigned canvas_width, canvas_height;
+static bool direct_valid, direct_dirty;
+static unsigned direct_redraws, direct_errors;
+static uint32_t direct_last;
+static unsigned direct_max_ms;
 static uint32_t refresh_last;
 static unsigned refresh_max_ms, refresh_calls, swap_count, copy_count;
 static bool pending;
@@ -407,6 +412,99 @@ done:
     for (;;) vTaskSuspend(NULL);
 }
 
+/* Called only by the LVGL task after lv_timer_handler has completed.
+ * The LCD driver copies a packed RGB565 rectangle into its RGB framebuffer.
+ * No LVGL image draw or intermediate partial-render buffers are needed. */
+void dashboard_video_after_ui(void)
+{
+    if (!panel || !lock || !atomic_load(&wanted)) return;
+    bool new_frame = false;
+    if (xSemaphoreTake(lock, 0) == pdTRUE) {
+        if (pending) {
+            if (width == 640 && height == 360) {
+                if (canvas_width || canvas_height) lv_obj_set_hidden(image, true);
+                uint8_t *old = displayed;
+                displayed = decoded;
+                decoded = old;
+                pending = false;
+                new_frame = direct_valid = true;
+                ++swap_count;
+            } else {
+                /* Preserve the existing Canvas path for other resolutions. */
+                lv_obj_set_hidden(image, false);
+                if (direct_valid) {
+                    direct_valid = false;
+                    lv_obj_invalidate(panel);
+                }
+            if (pending) {
+                int64_t start = esp_timer_get_time();
+                uint32_t stride = lv_draw_buf_width_to_stride(width, LV_COLOR_FORMAT_RGB565);
+                if ((size_t)stride * height <= PIXEL_CAP) {
+                    /* LVGL draws synchronously on its own task; the decoder never
+                     * writes the displayed buffer. Swap only inside the LVGL timer,
+                     * after the preceding draw has returned. For padded rows retain
+                     * the existing safe copy path. */
+                    if (stride == width * 2) {
+                        uint8_t *old = displayed;
+                        displayed = decoded;
+                        decoded = old;
+                        ++swap_count;
+                        lv_canvas_set_buffer(image, displayed, width, height, LV_COLOR_FORMAT_RGB565);
+                    } else {
+                        for (unsigned y = 0; y < height; ++y)
+                            memcpy(displayed + y * stride, decoded + y * width * 2, width * 2);
+                        ++copy_count;
+                        lv_canvas_set_buffer(image, displayed, width, height, LV_COLOR_FORMAT_RGB565);
+                    }
+                    if (canvas_width != width || canvas_height != height) {
+                        canvas_width = width;
+                        canvas_height = height;
+                        lv_obj_align(image, LV_ALIGN_CENTER, 0, 18);
+                    }
+                    lv_obj_invalidate(image);
+                    atomic_fetch_add(&shown, 1);
+                    atomic_fetch_add(&copy_us, (unsigned)(esp_timer_get_time() - start));
+                }
+                pending = false;
+            }
+        
+            }
+        }
+        xSemaphoreGive(lock);
+    }
+    if (!direct_valid || (!new_frame && !direct_dirty)) return;
+    if (canvas_width || canvas_height) {
+        lv_obj_set_hidden(image, true);
+        canvas_width = canvas_height = 0;
+    }
+    direct_dirty = false;
+    int64_t start = esp_timer_get_time();
+    esp_err_t err = esp_lcd_panel_draw_bitmap(dashboard_board_panel(),
+                                               80, 78, 720, 438, displayed);
+    if (err == ESP_OK) {
+        if (new_frame) {
+            uint32_t now = lv_tick_get();
+            if (direct_last && now - direct_last > direct_max_ms)
+                direct_max_ms = now - direct_last;
+            direct_last = now;
+            atomic_fetch_add(&shown, 1);
+            atomic_fetch_add(&copy_us, (unsigned)(esp_timer_get_time() - start));
+        } else ++direct_redraws;
+    } else {
+        ++direct_errors;
+        direct_dirty = true;
+        ESP_LOGW(TAG, "Direct LCD draw failed: %s", esp_err_to_name(err));
+    }
+}
+
+/* LVGL may repaint the opaque player background on UI changes. Restore
+ * the last direct frame after any overlapping UI flush. */
+void dashboard_video_ui_flushed(const lv_area_t *area)
+{
+    if (panel && direct_valid && area->x1 < 720 && area->x2 >= 80 &&
+        area->y1 < 438 && area->y2 >= 78) direct_dirty = true;
+}
+
 static void refresh(lv_timer_t *t)
 {
     (void)t;
@@ -430,37 +528,6 @@ static void refresh(lv_timer_t *t)
     if (interval > refresh_max_ms) refresh_max_ms = interval;
     ++refresh_calls;
     if (xSemaphoreTake(lock, 0) != pdTRUE) return;
-    if (pending) {
-        int64_t start = esp_timer_get_time();
-        uint32_t stride = lv_draw_buf_width_to_stride(width, LV_COLOR_FORMAT_RGB565);
-        if ((size_t)stride * height <= PIXEL_CAP) {
-            /* LVGL draws synchronously on its own task; the decoder never
-             * writes the displayed buffer. Swap only inside the LVGL timer,
-             * after the preceding draw has returned. For padded rows retain
-             * the existing safe copy path. */
-            if (stride == width * 2) {
-                uint8_t *old = displayed;
-                displayed = decoded;
-                decoded = old;
-                ++swap_count;
-                lv_canvas_set_buffer(image, displayed, width, height, LV_COLOR_FORMAT_RGB565);
-            } else {
-                for (unsigned y = 0; y < height; ++y)
-                    memcpy(displayed + y * stride, decoded + y * width * 2, width * 2);
-                ++copy_count;
-                lv_canvas_set_buffer(image, displayed, width, height, LV_COLOR_FORMAT_RGB565);
-            }
-            if (canvas_width != width || canvas_height != height) {
-                canvas_width = width;
-                canvas_height = height;
-                lv_obj_align(image, LV_ALIGN_CENTER, 0, 18);
-            }
-            lv_obj_invalidate(image);
-            atomic_fetch_add(&shown, 1);
-            atomic_fetch_add(&copy_us, (unsigned)(esp_timer_get_time() - start));
-        }
-        pending = false;
-    }
     if (strcmp(lv_label_get_text(status), message) != 0) lv_label_set_text(status, message);
     xSemaphoreGive(lock);
     uint32_t now = lv_tick_get();
@@ -470,11 +537,13 @@ static void refresh(lv_timer_t *t)
         unsigned rx = atomic_exchange(&received, 0), drop = atomic_exchange(&replaced, 0);
         unsigned dec = atomic_exchange(&decoded_count, 0), out = atomic_exchange(&shown, 0);
         unsigned du = atomic_exchange(&decode_us, 0), cu = atomic_exchange(&copy_us, 0);
-        ESP_LOGI(TAG, "PERF rx=%u decoded=%u shown=%u dropped=%u errors=%u fps=%.1f decode_avg_us=%u canvas_avg_us=%u fast=%u legacy=%u swaps=%u copies=%u refresh_calls=%u refresh_max_ms=%u",
+        ESP_LOGI(TAG, "PERF rx=%u decoded=%u shown=%u dropped=%u errors=%u fps=%.1f decode_avg_us=%u canvas_avg_us=%u fast=%u legacy=%u swaps=%u copies=%u refresh_calls=%u refresh_max_ms=%u direct_redraws=%u lcd_errors=%u frame_max_ms=%u",
                  rx, dec, out, drop, atomic_exchange(&decode_errors, 0), out * 1000.0 / elapsed,
                  dec ? du / dec : 0, out ? cu / out : 0,
                  atomic_exchange(&fast_count, 0), atomic_exchange(&legacy_count, 0),
-                 swap_count, copy_count, refresh_calls, refresh_max_ms);
+                 swap_count, copy_count, refresh_calls, refresh_max_ms,
+                 direct_redraws, direct_errors, direct_max_ms);
+        direct_redraws = direct_errors = direct_max_ms = 0;
         swap_count = copy_count = refresh_calls = refresh_max_ms = 0;
     }
 }
@@ -488,6 +557,7 @@ static void close_player(lv_event_t *event)
     /* Keep the timer alive until the RX worker has been reaped. */
     lv_obj_delete(panel);
     panel = image = status = NULL;
+    direct_valid = direct_dirty = false;
 }
 
 void dashboard_video_open(lv_event_t *event)
@@ -517,6 +587,7 @@ void dashboard_video_open(lv_event_t *event)
     lv_label_set_text(label, LV_SYMBOL_LEFT " Back");
     lv_obj_center(label);
     image = lv_canvas_create(panel);
+    lv_obj_set_hidden(image, true);
     status = lv_label_create(panel);
     lv_obj_set_style_text_color(status, lv_color_white(), 0);
     lv_obj_align(status, LV_ALIGN_TOP_MID, 30, 20);
@@ -533,6 +604,8 @@ void dashboard_video_open(lv_event_t *event)
     report("Connecting...");
     perf_last = refresh_last = lv_tick_get();
     canvas_width = canvas_height = 0;
+    direct_valid = direct_dirty = false;
+    direct_redraws = direct_errors = direct_max_ms = direct_last = 0;
     swap_count = copy_count = refresh_calls = refresh_max_ms = 0;
     atomic_store(&received, 0); atomic_store(&replaced, 0);
     atomic_store(&decoded_count, 0); atomic_store(&shown, 0);

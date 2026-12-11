@@ -10,6 +10,7 @@
 #include "freertos/task.h"
 #include "lvgl.h"
 #include "dashboard_board.h"
+#include "dashboard_video.h"
 extern void dashboard_screen_touch_activity(void);
 #include "ui.h"
 #include "eez_ui/fonts.h"
@@ -32,6 +33,7 @@ static void lcd_flush(lv_display_t *display, const lv_area_t *area, uint8_t *px)
     esp_err_t err = esp_lcd_panel_draw_bitmap(panel, area->x1, area->y1,
                                               area->x2 + 1, area->y2 + 1, px);
     if (err != ESP_OK) ESP_LOGE(TAG, "LCD flush failed: %s", esp_err_to_name(err));
+    dashboard_video_ui_flushed(area);
     lv_display_flush_ready(display);
 }
 
@@ -178,6 +180,7 @@ static void dashboard_lvgl_task(void *arg)
             ui_tick();
         }
         uint32_t wait_ms = lv_timer_handler();
+        dashboard_video_after_ui();
         /* Preserve responsive touch/keyboard and LVGL animation timers. */
         if (wait_ms < 3) wait_ms = 3;
         if (wait_ms > 5) wait_ms = 5;
