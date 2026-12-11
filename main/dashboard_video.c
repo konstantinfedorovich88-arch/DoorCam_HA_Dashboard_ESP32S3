@@ -479,8 +479,7 @@ void dashboard_video_after_ui(void)
     }
     direct_dirty = false;
     int64_t start = esp_timer_get_time();
-    esp_err_t err = esp_lcd_panel_draw_bitmap(dashboard_board_panel(),
-                                               80, 78, 720, 438, displayed);
+    esp_err_t err = dashboard_board_frame_write(80, 78, 720, 438, displayed, false);
     if (err == ESP_OK) {
         if (new_frame) {
             uint32_t now = lv_tick_get();
@@ -501,8 +500,10 @@ void dashboard_video_after_ui(void)
  * the last direct frame after any overlapping UI flush. */
 void dashboard_video_ui_flushed(const lv_area_t *area)
 {
-    if (panel && direct_valid && area->x1 < 720 && area->x2 >= 80 &&
-        area->y1 < 438 && area->y2 >= 78) direct_dirty = true;
+    (void)area;
+    /* The alternate LCD buffer may contain an older video frame even if
+     * the UI flush does not overlap the video rectangle. */
+    if (panel && direct_valid) direct_dirty = true;
 }
 
 static void refresh(lv_timer_t *t)
@@ -558,6 +559,8 @@ static void close_player(lv_event_t *event)
     lv_obj_delete(panel);
     panel = image = status = NULL;
     direct_valid = direct_dirty = false;
+    /* Replace the video rectangle in both physical buffers on return. */
+    lv_obj_invalidate(lv_screen_active());
 }
 
 void dashboard_video_open(lv_event_t *event)

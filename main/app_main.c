@@ -29,9 +29,8 @@ static uint32_t lv_tick_ms(void)
 
 static void lcd_flush(lv_display_t *display, const lv_area_t *area, uint8_t *px)
 {
-    esp_lcd_panel_handle_t panel = dashboard_board_panel();
-    esp_err_t err = esp_lcd_panel_draw_bitmap(panel, area->x1, area->y1,
-                                              area->x2 + 1, area->y2 + 1, px);
+    esp_err_t err = dashboard_board_frame_write(area->x1, area->y1,
+                                               area->x2 + 1, area->y2 + 1, px, true);
     if (err != ESP_OK) ESP_LOGE(TAG, "LCD flush failed: %s", esp_err_to_name(err));
     dashboard_video_ui_flushed(area);
     lv_display_flush_ready(display);
@@ -160,7 +159,10 @@ static void dashboard_lvgl_task(void *arg)
             three_seconds_logged = true;
             ESP_LOGI(TAG, "RGB diagnostic: splash at 3 seconds, Wi-Fi still OFF");
         }
-        lv_timer_handler();
+        if (dashboard_board_frame_begin()) {
+            lv_timer_handler();
+            dashboard_board_frame_present();
+        }
         vTaskDelay(pdMS_TO_TICKS(10));
     }
     ESP_LOGI(TAG, "RGB diagnostic: splash at 10 seconds, Wi-Fi still OFF; starting network next");
@@ -174,6 +176,10 @@ static void dashboard_lvgl_task(void *arg)
      * Wi-Fi snapshot reads during continuous RGB DMA scanout. */
     uint32_t last_ui_poll = lv_tick_get() - 100;
     while (true) {
+        if (!dashboard_board_frame_begin()) {
+            vTaskDelay(1);
+            continue;
+        }
         uint32_t now_ms = lv_tick_get();
         if (lv_tick_elaps(last_ui_poll) >= 100) {
             last_ui_poll = now_ms;
@@ -181,6 +187,7 @@ static void dashboard_lvgl_task(void *arg)
         }
         uint32_t wait_ms = lv_timer_handler();
         dashboard_video_after_ui();
+        dashboard_board_frame_present();
         /* Preserve responsive touch/keyboard and LVGL animation timers. */
         if (wait_ms < 3) wait_ms = 3;
         if (wait_ms > 5) wait_ms = 5;

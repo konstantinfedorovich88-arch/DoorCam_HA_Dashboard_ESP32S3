@@ -13,3 +13,8 @@ esp_err_t dashboard_board_touch_init(void);
 bool dashboard_board_touch_read(uint16_t *x, uint16_t *y);
 
 esp_err_t dashboard_board_rgb_restart(void);
+
+/* Called only on the LVGL task: begin, stage rectangles, then present. */
+bool dashboard_board_frame_begin(void);
+esp_err_t dashboard_board_frame_write(int x1, int y1, int x2, int y2, const void *pixels, bool ui);
+void dashboard_board_frame_present(void);
