@@ -14,6 +14,7 @@
 #include "jpeg_decoder.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/idf_additions.h"
 #include "freertos/semphr.h"
 #include <stdatomic.h>
 #include <string.h>
@@ -200,7 +201,9 @@ static void decoder_task(void *arg)
     }
     heap_caps_free(local);
     atomic_store(&decoder_running, false);
-    vTaskDelete(NULL);
+    /* RX owns the task handle and deletes it after the decoder releases its frame.
+     * Both tasks are pinned to core 0; RX has higher priority. */
+    for (;;) vTaskSuspend(NULL);
 }
 
 static void video_task(void *arg)
@@ -208,7 +211,9 @@ static void video_task(void *arg)
     (void)arg;
     ESP_LOGI(TAG, "RX worker started: internal=%u largest=%u PSRAM=%u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
     uint8_t *jpeg = heap_caps_malloc(JPEG_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    uint8_t *chunk = heap_caps_malloc(4096, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    uint8_t *chunk = heap_caps_malloc(4096, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    TaskHandle_t decoder_handle = NULL;
+    bool decoder_caps = false;
     uint8_t *decoder_buffer = heap_caps_malloc(JPEG_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     latest_jpeg = heap_caps_malloc(JPEG_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     latest_len = 0;
@@ -220,7 +225,19 @@ static void video_task(void *arg)
     bool async_decode = false;
     if (decoder_buffer && latest_jpeg) {
         atomic_store(&decoder_running, true);
-        if (xTaskCreatePinnedToCore(decoder_task, "video_decode", 8192, decoder_buffer, 3, NULL, 0) == pdPASS) {
+        BaseType_t created = pdFAIL;
+#if CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM && CONFIG_SPIRAM_XIP_FROM_PSRAM
+        created = xTaskCreatePinnedToCoreWithCaps(decoder_task, "video_decode", 8192,
+                                                 decoder_buffer, 3, &decoder_handle, 0,
+                                                 MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        decoder_caps = created == pdPASS;
+#endif
+        if (created != pdPASS) {
+            created = xTaskCreatePinnedToCore(decoder_task, "video_decode", 8192,
+                                              decoder_buffer, 3, &decoder_handle, 0);
+        }
+        if (created == pdPASS) {
+            ESP_LOGI(TAG, "Decoder stack: %s", decoder_caps ? "PSRAM" : "internal RAM");
             decoder_buffer = NULL;
             async_decode = true;
         } else atomic_store(&decoder_running, false);
@@ -307,6 +324,10 @@ static void video_task(void *arg)
 done:
     atomic_store(&wanted, false);
     while (atomic_load(&decoder_running)) vTaskDelay(1);
+    if (decoder_handle) {
+        if (decoder_caps) vTaskDeleteWithCaps(decoder_handle);
+        else vTaskDelete(decoder_handle);
+    }
     heap_caps_free(decoder_buffer);
     heap_caps_free(latest_jpeg);
     latest_jpeg = NULL;
@@ -367,7 +388,7 @@ void dashboard_video_open(lv_event_t *event)
     if (panel || atomic_load(&running)) return;
     if (!lock) lock = xSemaphoreCreateMutex();
     if (!lock) { ESP_LOGE(TAG, "Cannot allocate player mutex"); return; }
-    if (!decoded) decoded = heap_caps_malloc(PIXEL_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!decoded) decoded = heap_caps_aligned_alloc(64, PIXEL_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!displayed) displayed = heap_caps_aligned_alloc(64, PIXEL_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     panel = lv_obj_create(lv_layer_top());
     lv_obj_set_size(panel, 800, 480);

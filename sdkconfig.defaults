@@ -13,3 +13,5 @@ CONFIG_LCD_RGB_RESTART_IN_VSYNC=y
 # Keep RGB bounce-buffer access available during flash operations.
 CONFIG_SPIRAM_XIP_FROM_PSRAM=y
 CONFIG_ESP32S3_DATA_CACHE_LINE_64B=y
+# Permit the video decoder task to use a PSRAM stack explicitly.
+CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM=y
