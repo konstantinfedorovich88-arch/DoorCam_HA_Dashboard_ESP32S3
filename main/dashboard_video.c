@@ -12,6 +12,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "jpeg_decoder.h"
+#include "esp_jpeg_dec.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/idf_additions.h"
@@ -47,29 +48,88 @@ static void report(const char *text)
     xSemaphoreGive(lock);
 }
 
+/* The decoder is owned by exactly one worker per player session. */
+static jpeg_dec_handle_t fast_decoder;
+static bool fast_disabled;
+static unsigned fast_failures;
+
+static void close_fast_decoder(void)
+{
+    if (fast_decoder) jpeg_dec_close(fast_decoder);
+    fast_decoder = NULL;
+}
+
+static bool decode_fast(uint8_t *jpeg, unsigned len, unsigned *w, unsigned *h)
+{
+    if (fast_disabled) return false;
+    jpeg_error_t err;
+    if (!fast_decoder) {
+        jpeg_dec_config_t config = DEFAULT_JPEG_DEC_CONFIG();
+        config.output_type = JPEG_PIXEL_FORMAT_RGB565_LE;
+        err = jpeg_dec_open(&config, &fast_decoder);
+        if (err != JPEG_ERR_OK) {
+            ESP_LOGW(TAG, "esp_new_jpeg open failed: %d; using esp_jpeg", (int)err);
+            close_fast_decoder();
+            fast_disabled = true;
+            return false;
+        }
+    }
+    jpeg_dec_io_t io = { .inbuf = jpeg, .inbuf_len = (int)len, .outbuf = decoded };
+    jpeg_dec_header_info_t info = {0};
+    int out_len = 0;
+    err = jpeg_dec_parse_header(fast_decoder, &io, &info);
+    if (err == JPEG_ERR_OK && info.width && info.height &&
+        info.width <= 640 && info.height <= 420 &&
+        jpeg_dec_get_outbuf_len(fast_decoder, &out_len) == JPEG_ERR_OK &&
+        out_len > 0 && (size_t)out_len <= PIXEL_CAP &&
+        (size_t)out_len == (size_t)info.width * info.height * 2) {
+        err = jpeg_dec_process(fast_decoder, &io);
+        if (err == JPEG_ERR_OK) {
+            *w = info.width;
+            *h = info.height;
+            fast_failures = 0;
+            return true;
+        }
+    }
+    if (++fast_failures >= 3) fast_disabled = true;
+    ESP_LOGW(TAG, "esp_new_jpeg frame failed: %d; fallback%s", (int)err,
+             fast_disabled ? " for this session" : "");
+    close_fast_decoder();
+    return false;
+}
+
+static atomic_uint fast_count, legacy_count;
+
 static void decode(uint8_t *jpeg, unsigned len)
 {
-    esp_jpeg_image_cfg_t cfg = {
-        .indata = jpeg, .indata_size = len,
-        .outbuf = decoded, .outbuf_size = PIXEL_CAP,
-        .out_format = JPEG_IMAGE_FORMAT_RGB565,
-        .out_scale = JPEG_IMAGE_SCALE_0,
-    };
-    esp_jpeg_image_output_t info = {0};
-    if (esp_jpeg_get_image_info(&cfg, &info) != ESP_OK ||
-        !info.width || !info.height || info.width > 640 || info.height > 420 ||
-        (size_t)info.width * info.height * 2 > PIXEL_CAP) return;
-    /* Only the decoder writes decoded; UI reads it only when pending. */
     int64_t start = esp_timer_get_time();
-    if (esp_jpeg_decode(&cfg, &info) != ESP_OK) {
-        atomic_fetch_add(&decode_errors, 1);
-        return;
+    unsigned w = 0, h = 0;
+    if (decode_fast(jpeg, len, &w, &h)) {
+        atomic_fetch_add(&fast_count, 1);
+    } else {
+        esp_jpeg_image_cfg_t cfg = {
+            .indata = jpeg, .indata_size = len,
+            .outbuf = decoded, .outbuf_size = PIXEL_CAP,
+            .out_format = JPEG_IMAGE_FORMAT_RGB565,
+            .out_scale = JPEG_IMAGE_SCALE_0,
+        };
+        esp_jpeg_image_output_t info = {0};
+        if (esp_jpeg_get_image_info(&cfg, &info) != ESP_OK ||
+            !info.width || !info.height || info.width > 640 || info.height > 420 ||
+            (size_t)info.width * info.height * 2 > PIXEL_CAP ||
+            esp_jpeg_decode(&cfg, &info) != ESP_OK) {
+            atomic_fetch_add(&decode_errors, 1);
+            return;
+        }
+        w = info.width;
+        h = info.height;
+        atomic_fetch_add(&legacy_count, 1);
     }
     atomic_fetch_add(&decode_us, (unsigned)(esp_timer_get_time() - start));
     atomic_fetch_add(&decoded_count, 1);
     xSemaphoreTake(lock, portMAX_DELAY);
-    width = info.width;
-    height = info.height;
+    width = w;
+    height = h;
     pending = true;
     message[0] = 0;
     xSemaphoreGive(lock);
@@ -199,6 +259,7 @@ static void decoder_task(void *arg)
         if (len) decode(local, len);
         else vTaskDelay(pdMS_TO_TICKS(10) ? pdMS_TO_TICKS(10) : 1);
     }
+    close_fast_decoder();
     heap_caps_free(local);
     atomic_store(&decoder_running, false);
     /* RX owns the task handle and deletes it after the decoder releases its frame.
@@ -328,6 +389,7 @@ done:
         if (decoder_caps) vTaskDeleteWithCaps(decoder_handle);
         else vTaskDelete(decoder_handle);
     }
+    close_fast_decoder();
     heap_caps_free(decoder_buffer);
     heap_caps_free(latest_jpeg);
     latest_jpeg = NULL;
@@ -364,9 +426,10 @@ static void refresh(lv_timer_t *t)
         unsigned rx = atomic_exchange(&received, 0), drop = atomic_exchange(&replaced, 0);
         unsigned dec = atomic_exchange(&decoded_count, 0), out = atomic_exchange(&shown, 0);
         unsigned du = atomic_exchange(&decode_us, 0), cu = atomic_exchange(&copy_us, 0);
-        ESP_LOGI(TAG, "PERF rx=%u decoded=%u shown=%u dropped=%u errors=%u fps=%.1f decode_avg_us=%u canvas_avg_us=%u",
+        ESP_LOGI(TAG, "PERF rx=%u decoded=%u shown=%u dropped=%u errors=%u fps=%.1f decode_avg_us=%u canvas_avg_us=%u fast=%u legacy=%u",
                  rx, dec, out, drop, atomic_exchange(&decode_errors, 0), out * 1000.0 / elapsed,
-                 dec ? du / dec : 0, out ? cu / out : 0);
+                 dec ? du / dec : 0, out ? cu / out : 0,
+                 atomic_exchange(&fast_count, 0), atomic_exchange(&legacy_count, 0));
     }
 }
 
@@ -416,6 +479,10 @@ void dashboard_video_open(lv_event_t *event)
         return;
     }
     pending = false;
+    fast_disabled = false;
+    fast_failures = 0;
+    atomic_store(&fast_count, 0);
+    atomic_store(&legacy_count, 0);
     report("Connecting...");
     perf_last = lv_tick_get();
     atomic_store(&received, 0); atomic_store(&replaced, 0);
