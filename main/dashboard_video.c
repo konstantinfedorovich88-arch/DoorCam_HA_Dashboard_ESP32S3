@@ -36,6 +36,9 @@ static bool rx_caps;
 static atomic_bool rx_finished;
 static uint8_t *decoded, *displayed;
 static unsigned width, height;
+static unsigned canvas_width, canvas_height;
+static uint32_t refresh_last;
+static unsigned refresh_max_ms, refresh_calls, swap_count, copy_count;
 static bool pending;
 static uint8_t *latest_jpeg;
 static unsigned latest_len;
@@ -421,19 +424,41 @@ static void refresh(lv_timer_t *t)
         }
         return;
     }
+    uint32_t tick = lv_tick_get();
+    uint32_t interval = tick - refresh_last;
+    refresh_last = tick;
+    if (interval > refresh_max_ms) refresh_max_ms = interval;
+    ++refresh_calls;
     if (xSemaphoreTake(lock, 0) != pdTRUE) return;
     if (pending) {
         int64_t start = esp_timer_get_time();
         uint32_t stride = lv_draw_buf_width_to_stride(width, LV_COLOR_FORMAT_RGB565);
         if ((size_t)stride * height <= PIXEL_CAP) {
-            for (unsigned y = 0; y < height; ++y)
-                memcpy(displayed + y * stride, decoded + y * width * 2, width * 2);
-            lv_canvas_set_buffer(image, displayed, width, height, LV_COLOR_FORMAT_RGB565);
+            /* LVGL draws synchronously on its own task; the decoder never
+             * writes the displayed buffer. Swap only inside the LVGL timer,
+             * after the preceding draw has returned. For padded rows retain
+             * the existing safe copy path. */
+            if (stride == width * 2) {
+                uint8_t *old = displayed;
+                displayed = decoded;
+                decoded = old;
+                ++swap_count;
+                lv_canvas_set_buffer(image, displayed, width, height, LV_COLOR_FORMAT_RGB565);
+            } else {
+                for (unsigned y = 0; y < height; ++y)
+                    memcpy(displayed + y * stride, decoded + y * width * 2, width * 2);
+                ++copy_count;
+                lv_canvas_set_buffer(image, displayed, width, height, LV_COLOR_FORMAT_RGB565);
+            }
+            if (canvas_width != width || canvas_height != height) {
+                canvas_width = width;
+                canvas_height = height;
+                lv_obj_align(image, LV_ALIGN_CENTER, 0, 18);
+            }
+            lv_obj_invalidate(image);
             atomic_fetch_add(&shown, 1);
             atomic_fetch_add(&copy_us, (unsigned)(esp_timer_get_time() - start));
         }
-        lv_obj_align(image, LV_ALIGN_CENTER, 0, 18);
-        lv_obj_invalidate(image);
         pending = false;
     }
     if (strcmp(lv_label_get_text(status), message) != 0) lv_label_set_text(status, message);
@@ -445,10 +470,12 @@ static void refresh(lv_timer_t *t)
         unsigned rx = atomic_exchange(&received, 0), drop = atomic_exchange(&replaced, 0);
         unsigned dec = atomic_exchange(&decoded_count, 0), out = atomic_exchange(&shown, 0);
         unsigned du = atomic_exchange(&decode_us, 0), cu = atomic_exchange(&copy_us, 0);
-        ESP_LOGI(TAG, "PERF rx=%u decoded=%u shown=%u dropped=%u errors=%u fps=%.1f decode_avg_us=%u canvas_avg_us=%u fast=%u legacy=%u",
+        ESP_LOGI(TAG, "PERF rx=%u decoded=%u shown=%u dropped=%u errors=%u fps=%.1f decode_avg_us=%u canvas_avg_us=%u fast=%u legacy=%u swaps=%u copies=%u refresh_calls=%u refresh_max_ms=%u",
                  rx, dec, out, drop, atomic_exchange(&decode_errors, 0), out * 1000.0 / elapsed,
                  dec ? du / dec : 0, out ? cu / out : 0,
-                 atomic_exchange(&fast_count, 0), atomic_exchange(&legacy_count, 0));
+                 atomic_exchange(&fast_count, 0), atomic_exchange(&legacy_count, 0),
+                 swap_count, copy_count, refresh_calls, refresh_max_ms);
+        swap_count = copy_count = refresh_calls = refresh_max_ms = 0;
     }
 }
 
@@ -504,7 +531,9 @@ void dashboard_video_open(lv_event_t *event)
     atomic_store(&fast_count, 0);
     atomic_store(&legacy_count, 0);
     report("Connecting...");
-    perf_last = lv_tick_get();
+    perf_last = refresh_last = lv_tick_get();
+    canvas_width = canvas_height = 0;
+    swap_count = copy_count = refresh_calls = refresh_max_ms = 0;
     atomic_store(&received, 0); atomic_store(&replaced, 0);
     atomic_store(&decoded_count, 0); atomic_store(&shown, 0);
     atomic_store(&decode_us, 0); atomic_store(&copy_us, 0); atomic_store(&decode_errors, 0);
