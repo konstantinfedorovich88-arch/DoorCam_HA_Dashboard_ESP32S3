@@ -105,6 +105,8 @@ static void dashboard_lvgl_task(void *arg)
     }
     lv_display_set_buffers(display, buf1, buf2, bytes, LV_DISPLAY_RENDER_MODE_PARTIAL);
     lv_display_set_flush_cb(display, lcd_flush);
+    lv_timer_t *refr = lv_display_get_refr_timer(display);
+    if (refr) lv_timer_set_period(refr, 16);
     if (dashboard_board_touch_init() == ESP_OK) {
         lv_indev_t *touch = lv_indev_create();
         lv_indev_set_type(touch, LV_INDEV_TYPE_POINTER);
@@ -175,8 +177,12 @@ static void dashboard_lvgl_task(void *arg)
      * Keep LVGL input/timers responsive while reducing repeated HA mutex and
      * Wi-Fi snapshot reads during continuous RGB DMA scanout. */
     uint32_t last_ui_poll = lv_tick_get() - 100;
+    uint32_t perf_start = lv_tick_get();
+    unsigned loops = 0, handler_max = 0, blocked = 0;
+    uint64_t handler_sum = 0;
     while (true) {
         if (!dashboard_board_frame_begin()) {
+            ++blocked;
             vTaskDelay(1);
             continue;
         }
@@ -185,13 +191,26 @@ static void dashboard_lvgl_task(void *arg)
             last_ui_poll = now_ms;
             ui_tick();
         }
+        int64_t handler_start = esp_timer_get_time();
         uint32_t wait_ms = lv_timer_handler();
+        unsigned handler_us = (unsigned)(esp_timer_get_time() - handler_start);
+        handler_sum += handler_us;
+        if (handler_us > handler_max) handler_max = handler_us;
+        ++loops;
         dashboard_video_after_ui();
         dashboard_board_frame_present();
+        if (lv_tick_elaps(perf_start) >= 10000) {
+            ESP_LOGI("DASH_UI", "PERF video=%d loops=%u handler_avg_us=%u handler_max_us=%u fb_wait_ticks=%u",
+                     dashboard_video_active(), loops, loops ? (unsigned)(handler_sum / loops) : 0, handler_max, blocked);
+            perf_start = lv_tick_get();
+            loops = handler_max = blocked = 0;
+            handler_sum = 0;
+        }
         /* Preserve responsive touch/keyboard and LVGL animation timers. */
         if (wait_ms < 3) wait_ms = 3;
         if (wait_ms > 5) wait_ms = 5;
-        vTaskDelay(pdMS_TO_TICKS(wait_ms));
+        TickType_t ticks = pdMS_TO_TICKS(wait_ms);
+        vTaskDelay(ticks ? ticks : 1);
     }
 }
 

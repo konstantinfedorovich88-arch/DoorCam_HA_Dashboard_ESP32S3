@@ -1485,7 +1485,11 @@ void tick_screen_door_cam() {
     ha_settings_refresh();
     system_settings_refresh();
     wifi_password_refresh();
-    home_dynamic_tick();
+    /* Avoid layout/NVS work during drag or inertial scrolling, and while
+     * the opaque video overlay covers the dashboard. */
+    if (!dashboard_video_active() &&
+        (!home_dynamic_area || !lv_obj_is_scrolling(home_dynamic_area)))
+        home_dynamic_tick();
     static uint32_t last_status_tick;
     static int last_ha = -1, last_wifi = -1;
     if (home_ha_status && home_wifi_status &&

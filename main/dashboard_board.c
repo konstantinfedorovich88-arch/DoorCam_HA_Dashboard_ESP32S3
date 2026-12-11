@@ -212,6 +212,9 @@ esp_lcd_panel_handle_t dashboard_board_panel(void)
 /* GT911: 16-bit register address, high byte first. Polling avoids an
  * unverified interrupt GPIO and leaves the proven RGB wiring untouched. */
 static i2c_master_dev_handle_t s_touch;
+static bool s_touch_pressed;
+static uint16_t s_touch_x, s_touch_y;
+static int64_t s_touch_sample_us;
 
 static esp_err_t gt911_read(uint16_t reg, uint8_t *data, size_t len)
 {
@@ -232,7 +235,7 @@ esp_err_t dashboard_board_touch_init(void)
         i2c_device_config_t cfg = {
             .dev_addr_length = I2C_ADDR_BIT_LEN_7,
             .device_address = addresses[i],
-            .scl_speed_hz = 100000,
+            .scl_speed_hz = 400000,
         };
         i2c_master_dev_handle_t dev = NULL;
         esp_err_t err = i2c_master_bus_add_device(s_i2c_bus, &cfg, &dev);
@@ -256,26 +259,34 @@ bool dashboard_board_touch_read(uint16_t *x, uint16_t *y)
 {
     if (!s_touch) return false;
     uint8_t status = 0;
-    if (gt911_read(0x814e, &status, 1) != ESP_OK) return false;
-    if (!(status & 0x80)) return false;
-    bool pressed = false;
-    if ((status & 0x0f) > 0 && (status & 0x0f) <= 5) {
-        uint8_t point[8] = {0};
-        if (gt911_read(0x814f, point, sizeof(point)) == ESP_OK) {
-            uint16_t px = (uint16_t)point[1] | ((uint16_t)point[2] << 8);
-            uint16_t py = (uint16_t)point[3] | ((uint16_t)point[4] << 8);
-            /* GT911 first point begins at 0x814F: track ID, X_L, X_H, Y_L, Y_H. */
-            uint16_t screen_x = px;
-            uint16_t screen_y = py;
-            if (screen_x < LCD_W && screen_y < LCD_H) {
-                *x = screen_x;
-                *y = screen_y;
-                pressed = true;
+    int64_t now = esp_timer_get_time();
+    if (gt911_read(0x814e, &status, 1) == ESP_OK && (status & 0x80)) {
+        unsigned count = status & 0x0f;
+        if (!count) {
+            s_touch_pressed = false;
+            s_touch_sample_us = now;
+        } else if (count <= 5) {
+            uint8_t point[8] = {0};
+            if (gt911_read(0x814f, point, sizeof(point)) == ESP_OK) {
+                uint16_t px = (uint16_t)point[1] | ((uint16_t)point[2] << 8);
+                uint16_t py = (uint16_t)point[3] | ((uint16_t)point[4] << 8);
+                if (px < LCD_W && py < LCD_H) {
+                    s_touch_x = px;
+                    s_touch_y = py;
+                    s_touch_pressed = true;
+                    s_touch_sample_us = now;
+                }
             }
         }
+        (void)gt911_write(0x814e, 0);
     }
-    (void)gt911_write(0x814e, 0);
-    return pressed;
+    /* No new GT911 sample is not a finger-up event. Preserve a held
+     * coordinate between reports, with a bounded lost-report timeout. */
+    if (s_touch_pressed && now - s_touch_sample_us > 120000)
+        s_touch_pressed = false;
+    *x = s_touch_x;
+    *y = s_touch_y;
+    return s_touch_pressed;
 }
 
 esp_err_t dashboard_board_rgb_restart(void)
