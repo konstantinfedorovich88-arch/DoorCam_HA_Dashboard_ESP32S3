@@ -66,13 +66,18 @@ bool dashboard_board_frame_begin(void)
     s_back ^= 1;
     /* Mirror only changed UI spans. Video spans need not be copied:
      * each direct video presentation supplies the latest full rectangle. */
-    for (unsigned y = 0; y < LCD_H; ++y) {
+    for (unsigned y = 0; y < LCD_H;) {
         unsigned x = s_ui_left[y], end = s_ui_right[y];
-        if (x < end) {
-            size_t off = ((size_t)y * LCD_W + x) * 2;
-            memcpy((uint8_t *)s_fb[s_back] + off,
-                   (uint8_t *)s_fb[front] + off, (end - x) * 2);
+        if (x >= end) { ++y; continue; }
+        unsigned rows = 1;
+        if (x == 0 && end == LCD_W) {
+            while (y + rows < LCD_H && s_ui_left[y + rows] == 0 &&
+                   s_ui_right[y + rows] == LCD_W) ++rows;
         }
+        size_t off = ((size_t)y * LCD_W + x) * 2;
+        memcpy((uint8_t *)s_fb[s_back] + off,
+               (uint8_t *)s_fb[front] + off, (size_t)(end - x) * 2 * rows);
+        y += rows;
     }
     clear_ui_dirty();
     s_inflight = false;
@@ -87,10 +92,16 @@ esp_err_t dashboard_board_frame_write(int x1, int y1, int x2, int y2,
         x1 >= x2 || y1 >= y2) return ESP_ERR_INVALID_ARG;
     size_t row = (size_t)(x2 - x1) * 2;
     const uint8_t *src = pixels;
+    if (x1 == 0 && x2 == LCD_W) {
+        memcpy((uint8_t *)s_fb[s_back] + (size_t)y1 * LCD_W * 2,
+               src, row * (y2 - y1));
+    }
     for (int y = y1; y < y2; ++y) {
-        memcpy((uint8_t *)s_fb[s_back] + ((size_t)y * LCD_W + x1) * 2,
-               src, row);
-        src += row;
+        if (x1 != 0 || x2 != LCD_W) {
+            memcpy((uint8_t *)s_fb[s_back] + ((size_t)y * LCD_W + x1) * 2,
+                   src, row);
+            src += row;
+        }
         if (ui) {
             if (x1 < s_ui_left[y]) s_ui_left[y] = x1;
             if (x2 > s_ui_right[y]) s_ui_right[y] = x2;
@@ -219,13 +230,13 @@ static int64_t s_touch_sample_us;
 static esp_err_t gt911_read(uint16_t reg, uint8_t *data, size_t len)
 {
     uint8_t addr[] = {(uint8_t)(reg >> 8), (uint8_t)reg};
-    return i2c_master_transmit_receive(s_touch, addr, sizeof(addr), data, len, 50);
+    return i2c_master_transmit_receive(s_touch, addr, sizeof(addr), data, len, 10);
 }
 
 static esp_err_t gt911_write(uint16_t reg, uint8_t value)
 {
     uint8_t data[] = {(uint8_t)(reg >> 8), (uint8_t)reg, value};
-    return i2c_master_transmit(s_touch, data, sizeof(data), 50);
+    return i2c_master_transmit(s_touch, data, sizeof(data), 10);
 }
 
 esp_err_t dashboard_board_touch_init(void)

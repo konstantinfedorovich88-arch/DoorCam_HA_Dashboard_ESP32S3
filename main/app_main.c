@@ -18,6 +18,8 @@ extern void dashboard_screen_touch_activity(void);
 #include "dashboard_ha.h"
 
 static const char *TAG = "DASH_APP";
+static unsigned ui_flushes, ui_frames;
+static uint64_t ui_pixels, ui_flush_us;
 #define DISPLAY_W 800
 #define DISPLAY_H 480
 #define DRAW_LINES 16
@@ -29,9 +31,14 @@ static uint32_t lv_tick_ms(void)
 
 static void lcd_flush(lv_display_t *display, const lv_area_t *area, uint8_t *px)
 {
+    int64_t start = esp_timer_get_time();
     esp_err_t err = dashboard_board_frame_write(area->x1, area->y1,
                                                area->x2 + 1, area->y2 + 1, px, true);
     if (err != ESP_OK) ESP_LOGE(TAG, "LCD flush failed: %s", esp_err_to_name(err));
+    ++ui_flushes;
+    ui_pixels += (uint64_t)(area->x2 - area->x1 + 1) * (area->y2 - area->y1 + 1);
+    ui_flush_us += esp_timer_get_time() - start;
+    if (lv_display_flush_is_last(display)) ++ui_frames;
     dashboard_video_ui_flushed(area);
     lv_display_flush_ready(display);
 }
@@ -106,7 +113,7 @@ static void dashboard_lvgl_task(void *arg)
     lv_display_set_buffers(display, buf1, buf2, bytes, LV_DISPLAY_RENDER_MODE_PARTIAL);
     lv_display_set_flush_cb(display, lcd_flush);
     lv_timer_t *refr = lv_display_get_refr_timer(display);
-    if (refr) lv_timer_set_period(refr, 16);
+    if (refr) lv_timer_set_period(refr, 33);
     if (dashboard_board_touch_init() == ESP_OK) {
         lv_indev_t *touch = lv_indev_create();
         lv_indev_set_type(touch, LV_INDEV_TYPE_POINTER);
@@ -179,13 +186,18 @@ static void dashboard_lvgl_task(void *arg)
     uint32_t last_ui_poll = lv_tick_get() - 100;
     uint32_t perf_start = lv_tick_get();
     unsigned loops = 0, handler_max = 0, blocked = 0;
+    uint64_t sync_us = 0;
+    ui_flushes = ui_frames = 0;
+    ui_pixels = ui_flush_us = 0;
     uint64_t handler_sum = 0;
     while (true) {
+        int64_t sync_start = esp_timer_get_time();
         if (!dashboard_board_frame_begin()) {
             ++blocked;
             vTaskDelay(1);
             continue;
         }
+        sync_us += esp_timer_get_time() - sync_start;
         uint32_t now_ms = lv_tick_get();
         if (lv_tick_elaps(last_ui_poll) >= 100) {
             last_ui_poll = now_ms;
@@ -200,8 +212,14 @@ static void dashboard_lvgl_task(void *arg)
         dashboard_video_after_ui();
         dashboard_board_frame_present();
         if (lv_tick_elaps(perf_start) >= 10000) {
-            ESP_LOGI("DASH_UI", "PERF video=%d loops=%u handler_avg_us=%u handler_max_us=%u fb_wait_ticks=%u",
-                     dashboard_video_active(), loops, loops ? (unsigned)(handler_sum / loops) : 0, handler_max, blocked);
+            ESP_LOGI("DASH_UI", "PERF video=%d loops=%u handler_avg_us=%u handler_max_us=%u fb_wait_ticks=%u ui_fps=%.1f flushes=%u pixels=%llu flush_avg_us=%u sync_total_ms=%u",
+                     dashboard_video_active(), loops, loops ? (unsigned)(handler_sum / loops) : 0, handler_max, blocked,
+                     ui_frames * 1000.0 / lv_tick_elaps(perf_start), ui_flushes,
+                     (unsigned long long)ui_pixels,
+                     ui_flushes ? (unsigned)(ui_flush_us / ui_flushes) : 0,
+                     (unsigned)(sync_us / 1000));
+            ui_flushes = ui_frames = 0;
+            ui_pixels = ui_flush_us = sync_us = 0;
             perf_start = lv_tick_get();
             loops = handler_max = blocked = 0;
             handler_sum = 0;
