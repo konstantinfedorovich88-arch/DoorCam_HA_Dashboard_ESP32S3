@@ -9,6 +9,7 @@
 #include "esp_http_client.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "jpeg_decoder.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -30,6 +31,10 @@ static atomic_bool wanted, running;
 static uint8_t *decoded, *displayed;
 static unsigned width, height;
 static bool pending;
+static uint8_t *latest_jpeg;
+static unsigned latest_len;
+static atomic_bool decoder_running;
+static atomic_uint received, replaced, decoded_count, shown, decode_us, copy_us, decode_errors;
 static char message[64] = "Connecting...";
 
 static void report(const char *text)
@@ -51,15 +56,19 @@ static void decode(uint8_t *jpeg, unsigned len)
     if (esp_jpeg_get_image_info(&cfg, &info) != ESP_OK ||
         !info.width || !info.height || info.width > 640 || info.height > 420 ||
         (size_t)info.width * info.height * 2 > PIXEL_CAP) return;
-    xSemaphoreTake(lock, portMAX_DELAY);
-    if (!pending && atomic_load(&wanted)) {
-        if (esp_jpeg_decode(&cfg, &info) == ESP_OK) {
-            width = info.width;
-            height = info.height;
-            pending = true;
-            message[0] = 0;
-        }
+    /* Only the decoder writes decoded; UI reads it only when pending. */
+    int64_t start = esp_timer_get_time();
+    if (esp_jpeg_decode(&cfg, &info) != ESP_OK) {
+        atomic_fetch_add(&decode_errors, 1);
+        return;
     }
+    atomic_fetch_add(&decode_us, (unsigned)(esp_timer_get_time() - start));
+    atomic_fetch_add(&decoded_count, 1);
+    xSemaphoreTake(lock, portMAX_DELAY);
+    width = info.width;
+    height = info.height;
+    pending = true;
+    message[0] = 0;
     xSemaphoreGive(lock);
 }
 
@@ -96,15 +105,49 @@ static void tcp_probe(const char *host, unsigned port)
     close(fd);
 }
 
+/* Three compressed buffers: network assembly, latest complete frame,
+ * and decoder-owned frame. Ownership swaps under the short mutex. */
+static void decoder_task(void *arg)
+{
+    uint8_t *local = arg;
+    while (atomic_load(&wanted)) {
+        unsigned len = 0;
+        xSemaphoreTake(lock, portMAX_DELAY);
+        if (!pending && latest_len) {
+            uint8_t *old = local;
+            local = latest_jpeg;
+            latest_jpeg = old;
+            len = latest_len;
+            latest_len = 0;
+        }
+        xSemaphoreGive(lock);
+        if (len) decode(local, len);
+        else vTaskDelay(pdMS_TO_TICKS(10) ? pdMS_TO_TICKS(10) : 1);
+    }
+    heap_caps_free(local);
+    atomic_store(&decoder_running, false);
+    vTaskDelete(NULL);
+}
+
 static void video_task(void *arg)
 {
     (void)arg;
     uint8_t *jpeg = heap_caps_malloc(JPEG_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     uint8_t *chunk = heap_caps_malloc(4096, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    if (!jpeg || !chunk) {
+    uint8_t *decoder_buffer = heap_caps_malloc(JPEG_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    latest_jpeg = heap_caps_malloc(JPEG_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    latest_len = 0;
+    if (!jpeg || !chunk || !decoder_buffer || !latest_jpeg) {
         report("Not enough memory");
         goto done;
     }
+    atomic_store(&decoder_running, true);
+    if (xTaskCreatePinnedToCore(decoder_task, "video_decode", 4096, decoder_buffer, 3, NULL, 0) != pdPASS) {
+        atomic_store(&decoder_running, false);
+        report("Cannot start JPEG decoder");
+        goto done;
+    }
+    decoder_buffer = NULL; /* ownership transferred */
     bool probed = false;
     while (atomic_load(&wanted)) {
         dash_wifi_snapshot_t wifi;
@@ -154,7 +197,14 @@ static void video_task(void *arg)
                             } else {
                                 jpeg[used++] = b;
                                 if (prev == 0xff && b == 0xd9) {
-                                    decode(jpeg, used);
+                                    xSemaphoreTake(lock, portMAX_DELAY);
+                                    if (latest_len) atomic_fetch_add(&replaced, 1);
+                                    uint8_t *old = latest_jpeg;
+                                    latest_jpeg = jpeg;
+                                    jpeg = old;
+                                    latest_len = used;
+                                    atomic_fetch_add(&received, 1);
+                                    xSemaphoreGive(lock);
                                     used = 0;
                                 }
                             }
@@ -174,6 +224,11 @@ static void video_task(void *arg)
             vTaskDelay(pdMS_TO_TICKS(100));
     }
 done:
+    atomic_store(&wanted, false);
+    while (atomic_load(&decoder_running)) vTaskDelay(1);
+    heap_caps_free(decoder_buffer);
+    heap_caps_free(latest_jpeg);
+    latest_jpeg = NULL;
     heap_caps_free(chunk);
     heap_caps_free(jpeg);
     atomic_store(&running, false);
@@ -185,18 +240,33 @@ static void refresh(lv_timer_t *t)
     (void)t;
     if (xSemaphoreTake(lock, 0) != pdTRUE) return;
     if (pending) {
+        int64_t start = esp_timer_get_time();
         uint32_t stride = lv_draw_buf_width_to_stride(width, LV_COLOR_FORMAT_RGB565);
         if ((size_t)stride * height <= PIXEL_CAP) {
             for (unsigned y = 0; y < height; ++y)
                 memcpy(displayed + y * stride, decoded + y * width * 2, width * 2);
             lv_canvas_set_buffer(image, displayed, width, height, LV_COLOR_FORMAT_RGB565);
+            atomic_fetch_add(&shown, 1);
+            atomic_fetch_add(&copy_us, (unsigned)(esp_timer_get_time() - start));
         }
         lv_obj_align(image, LV_ALIGN_CENTER, 0, 18);
         lv_obj_invalidate(image);
         pending = false;
     }
-    lv_label_set_text(status, message);
+    if (strcmp(lv_label_get_text(status), message) != 0) lv_label_set_text(status, message);
     xSemaphoreGive(lock);
+    static uint32_t last;
+    uint32_t now = lv_tick_get();
+    uint32_t elapsed = now - last;
+    if (elapsed >= 10000) {
+        last = now;
+        unsigned rx = atomic_exchange(&received, 0), drop = atomic_exchange(&replaced, 0);
+        unsigned dec = atomic_exchange(&decoded_count, 0), out = atomic_exchange(&shown, 0);
+        unsigned du = atomic_exchange(&decode_us, 0), cu = atomic_exchange(&copy_us, 0);
+        ESP_LOGI(TAG, "PERF rx=%u decoded=%u shown=%u dropped=%u errors=%u fps=%.1f decode_avg_us=%u canvas_avg_us=%u",
+                 rx, dec, out, drop, atomic_exchange(&decode_errors, 0), out * 1000.0 / elapsed,
+                 dec ? du / dec : 0, out ? cu / out : 0);
+    }
 }
 
 bool dashboard_video_active(void) { return panel != NULL; }
@@ -246,7 +316,7 @@ void dashboard_video_open(lv_event_t *event)
     }
     pending = false;
     report("Connecting...");
-    timer = lv_timer_create(refresh, 50, NULL);
+    timer = lv_timer_create(refresh, 10, NULL);
     atomic_store(&wanted, true);
     atomic_store(&running, true);
     if (xTaskCreatePinnedToCore(video_task, "doorcam_video", 8192, NULL, 4, NULL, 0) != pdPASS) {
