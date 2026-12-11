@@ -31,6 +31,9 @@ static lv_obj_t *panel, *image, *status;
 static lv_timer_t *timer;
 static SemaphoreHandle_t lock;
 static atomic_bool wanted, running;
+static TaskHandle_t rx_handle;
+static bool rx_caps;
+static atomic_bool rx_finished;
 static uint8_t *decoded, *displayed;
 static unsigned width, height;
 static bool pending;
@@ -395,13 +398,29 @@ done:
     latest_jpeg = NULL;
     heap_caps_free(chunk);
     heap_caps_free(jpeg);
-    atomic_store(&running, false);
-    vTaskDelete(NULL);
+    atomic_store(&rx_finished, true);
+    /* A task with a capability-allocated stack must be deleted externally.
+     * The LVGL timer reaps the suspended worker even after the panel closes. */
+    for (;;) vTaskSuspend(NULL);
 }
 
 static void refresh(lv_timer_t *t)
 {
     (void)t;
+    if (rx_handle && atomic_load(&rx_finished) && eTaskGetState(rx_handle) == eSuspended) {
+        if (rx_caps) vTaskDeleteWithCaps(rx_handle);
+        else vTaskDelete(rx_handle);
+        rx_handle = NULL;
+        atomic_store(&running, false);
+        ESP_LOGI(TAG, "RX worker stopped");
+    }
+    if (!panel) {
+        if (!atomic_load(&running) && timer) {
+            lv_timer_delete(timer);
+            timer = NULL;
+        }
+        return;
+    }
     if (xSemaphoreTake(lock, 0) != pdTRUE) return;
     if (pending) {
         int64_t start = esp_timer_get_time();
@@ -439,7 +458,7 @@ static void close_player(lv_event_t *event)
 {
     (void)event;
     atomic_store(&wanted, false);
-    if (timer) { lv_timer_delete(timer); timer = NULL; }
+    /* Keep the timer alive until the RX worker has been reaped. */
     lv_obj_delete(panel);
     panel = image = status = NULL;
 }
@@ -449,6 +468,7 @@ void dashboard_video_open(lv_event_t *event)
     (void)event;
     ESP_LOGI(TAG, "Open requested: panel=%d running=%d", panel != NULL, atomic_load(&running));
     if (panel || atomic_load(&running)) return;
+    if (timer) { lv_timer_delete(timer); timer = NULL; }
     if (!lock) lock = xSemaphoreCreateMutex();
     if (!lock) { ESP_LOGE(TAG, "Cannot allocate player mutex"); return; }
     if (!decoded) decoded = heap_caps_aligned_alloc(64, PIXEL_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -491,11 +511,28 @@ void dashboard_video_open(lv_event_t *event)
     timer = lv_timer_create(refresh, 10, NULL);
     atomic_store(&wanted, true);
     atomic_store(&running, true);
-    if (xTaskCreatePinnedToCore(video_task, "doorcam_video", 8192, NULL, 4, NULL, 0) != pdPASS) {
+    atomic_store(&rx_finished, false);
+    rx_handle = NULL;
+    rx_caps = false;
+    BaseType_t created = pdFAIL;
+#if CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM && CONFIG_SPIRAM_XIP_FROM_PSRAM
+    created = xTaskCreatePinnedToCoreWithCaps(video_task, "doorcam_video", 8192,
+                                             NULL, 4, &rx_handle, 0,
+                                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    rx_caps = created == pdPASS;
+#endif
+    if (created != pdPASS) {
+        created = xTaskCreatePinnedToCore(video_task, "doorcam_video", 8192,
+                                          NULL, 4, &rx_handle, 0);
+    }
+    if (created != pdPASS) {
+        rx_handle = NULL;
         atomic_store(&running, false);
         atomic_store(&wanted, false);
         ESP_LOGE(TAG, "RX task creation failed: internal=%u largest=%u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
         report("Cannot start video task");
+    } else {
+        ESP_LOGI(TAG, "RX stack: %s", rx_caps ? "PSRAM" : "internal RAM");
     }
     ESP_LOGI(TAG, "Player opened");
 }
