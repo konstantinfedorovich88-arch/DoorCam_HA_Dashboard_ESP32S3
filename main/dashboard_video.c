@@ -6,7 +6,8 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <unistd.h>
-#include "esp_http_client.h"
+#include <strings.h>
+#include <stdlib.h>
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -73,12 +74,11 @@ static void decode(uint8_t *jpeg, unsigned len)
     xSemaphoreGive(lock);
 }
 
-/* Compare new TCP connections independently of esp_http_client.
- * Nonblocking connect keeps the worker bounded even on a filtered port. */
-static void tcp_probe(const char *host, unsigned port)
+/* Nonblocking connect with bounded timeout. */
+static int tcp_connect(const char *host, unsigned port)
 {
     int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (fd < 0) { ESP_LOGW(TAG, "TCP probe socket: errno=%d", errno); return; }
+    if (fd < 0) { ESP_LOGW(TAG, "TCP probe socket: errno=%d", errno); return -1; }
     struct sockaddr_in addr = {0};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);
@@ -86,7 +86,7 @@ static void tcp_probe(const char *host, unsigned port)
         fcntl(fd, F_SETFL, O_NONBLOCK) < 0) {
         ESP_LOGW(TAG, "TCP probe setup failed: errno=%d", errno);
         close(fd);
-        return;
+        return -1;
     }
     int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
     int error = rc == 0 ? 0 : errno;
@@ -102,8 +102,81 @@ static void tcp_probe(const char *host, unsigned port)
                 error = errno;
         } else error = rc == 0 ? ETIMEDOUT : errno;
     }
-    ESP_LOGI(TAG, "TCP probe %s:%u: errno=%d (%s)", host, port, error, strerror(error));
+    ESP_LOGI(TAG, "TCP connect %s:%u: errno=%d (%s)", host, port, error, strerror(error));
+    if (error || fcntl(fd, F_SETFL, 0) < 0) { close(fd); return -1; }
+    struct timeval timeout = { .tv_sec = 5 };
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0 ||
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) < 0) {
+        close(fd); return -1;
+    }
+    return fd;
+}
+
+/* Local IPv4 HTTP/1.0 stream: no chunk framing in JPEG payload. */
+static int open_mjpeg(void)
+{
+    const char *url = CONFIG_DASH_VIDEO_URL;
+    char host[16], request[512], line[512];
+    unsigned port = 80;
+    if (strncmp(url, "http://", 7) != 0) return -1;
+    const char *authority = url + 7;
+    const char *path = strchr(authority, '/');
+    if (!path) return -1;
+    const char *colon = memchr(authority, ':', path - authority);
+    size_t len = (colon ? colon : path) - authority;
+    if (!len || len >= sizeof(host)) return -1;
+    memcpy(host, authority, len);
+    host[len] = 0;
+    if (colon) {
+        char *end;
+        unsigned long value = strtoul(colon + 1, &end, 10);
+        if (end != path || value == 0 || value > 65535) return -1;
+        port = (unsigned)value;
+    }
+    int n = snprintf(request, sizeof(request),
+                     "GET %s HTTP/1.0\r\nHost: %s:%u\r\nUser-Agent: DoorCam-S3\r\nConnection: close\r\n\r\n",
+                     path, host, port);
+    if (n <= 0 || (size_t)n >= sizeof(request)) return -1;
+    int fd = tcp_connect(host, port);
+    if (fd < 0) return -1;
+    for (int sent = 0; sent < n;) {
+        int count = send(fd, request + sent, n - sent, 0);
+        if (count <= 0) goto fail;
+        sent += count;
+    }
+    unsigned used = 0, total = 0;
+    bool first = true;
+    int code = 0;
+    int64_t deadline = esp_timer_get_time() + 5000000;
+    while (atomic_load(&wanted) && total++ < 8192 && esp_timer_get_time() < deadline) {
+        char c;
+        if (recv(fd, &c, 1, 0) != 1) goto fail;
+        if (c != '\n') {
+            if (used >= sizeof(line) - 1) goto fail;
+            line[used++] = c;
+            continue;
+        }
+        if (used && line[used - 1] == '\r') --used;
+        line[used] = 0;
+        if (first) {
+            first = false;
+            if (sscanf(line, "HTTP/%*s %d", &code) != 1 || code != 200) {
+                ESP_LOGW(TAG, "HTTP response: %s", line);
+                goto fail;
+            }
+        } else if (!used) {
+            ESP_LOGI(TAG, "HTTP status=%d (raw TCP)", code);
+            return fd;
+        } else if (strncasecmp(line, "Transfer-Encoding:", 18) == 0) {
+            ESP_LOGW(TAG, "Unsupported HTTP transfer encoding: %s", line);
+            goto fail;
+        }
+        used = 0;
+    }
+fail:
+    ESP_LOGW(TAG, "Raw HTTP setup failed: errno=%d", errno);
     close(fd);
+    return -1;
 }
 
 /* Three compressed buffers: network assembly, latest complete frame,
@@ -177,68 +250,54 @@ static void video_task(void *arg)
         if (!probed) {
             probed = true;
             ESP_LOGI(TAG, "Configured video URL: %s", CONFIG_DASH_VIDEO_URL);
-            tcp_probe("192.168.0.215", 8123);
-            if (atomic_load(&wanted)) tcp_probe("192.168.0.215", 1984);
+
         }
         if (!atomic_load(&wanted)) break;
         ESP_LOGI(TAG, "HTTP connect attempt from STA %s", wifi.ip);
         report("Connecting...");
-        esp_http_client_config_t cfg = {
-            .url = CONFIG_DASH_VIDEO_URL, .timeout_ms = 5000, .buffer_size = 4096,
-        };
-        esp_http_client_handle_t http = esp_http_client_init(&cfg);
-        if (http) {
-            esp_err_t open_err = esp_http_client_open(http, 0);
-            if (open_err == ESP_OK) {
-                esp_http_client_fetch_headers(http);
-                ESP_LOGI(TAG, "HTTP status=%d", esp_http_client_get_status_code(http));
-                if (esp_http_client_get_status_code(http) == 200) {
-                    unsigned used = 0;
-                    uint8_t prev = 0;
-                    while (atomic_load(&wanted)) {
-                        int n = esp_http_client_read(http, (char *)chunk, 4096);
-                        if (n <= 0) break;
-                        for (int i = 0; i < n && atomic_load(&wanted); ++i) {
-                            uint8_t b = chunk[i];
-                            if (!used) {
-                                if (prev == 0xff && b == 0xd8) {
-                                    jpeg[0] = 0xff; jpeg[1] = 0xd8; used = 2;
-                                }
-                            } else if (used >= JPEG_CAP) {
+        int fd = open_mjpeg();
+        if (fd >= 0) {
+            unsigned used = 0;
+            uint8_t prev = 0;
+            while (atomic_load(&wanted)) {
+                int n = recv(fd, chunk, 4096, 0);
+                if (n <= 0) { ESP_LOGW(TAG, "MJPEG read ended: n=%d errno=%d", n, errno); break; }
+                for (int i = 0; i < n && atomic_load(&wanted); ++i) {
+                    uint8_t b = chunk[i];
+                    if (!used) {
+                        if (prev == 0xff && b == 0xd8) {
+                            jpeg[0] = 0xff; jpeg[1] = 0xd8; used = 2;
+                        }
+                    } else if (used >= JPEG_CAP) {
+                        used = 0;
+                    } else {
+                        jpeg[used++] = b;
+                        if (prev == 0xff && b == 0xd9) {
+                            atomic_fetch_add(&received, 1);
+                            if (!async_decode) {
+                                xSemaphoreTake(lock, portMAX_DELAY);
+                                bool ready = !pending;
+                                xSemaphoreGive(lock);
+                                if (ready) decode(jpeg, used);
+                                else atomic_fetch_add(&replaced, 1);
                                 used = 0;
-                            } else {
-                                jpeg[used++] = b;
-                                if (prev == 0xff && b == 0xd9) {
-                                    atomic_fetch_add(&received, 1);
-                                    if (!async_decode) {
-                                        xSemaphoreTake(lock, portMAX_DELAY);
-                                        bool ready = !pending;
-                                        xSemaphoreGive(lock);
-                                        if (ready) decode(jpeg, used);
-                                        else atomic_fetch_add(&replaced, 1);
-                                        used = 0;
-                                        prev = b;
-                                        continue;
-                                    }
-                                    xSemaphoreTake(lock, portMAX_DELAY);
-                                    if (latest_len) atomic_fetch_add(&replaced, 1);
-                                    uint8_t *old = latest_jpeg;
-                                    latest_jpeg = jpeg;
-                                    jpeg = old;
-                                    latest_len = used;
-                                    xSemaphoreGive(lock);
-                                    used = 0;
-                                }
+                                prev = b;
+                                continue;
                             }
-                            prev = b;
+                            xSemaphoreTake(lock, portMAX_DELAY);
+                            if (latest_len) atomic_fetch_add(&replaced, 1);
+                            uint8_t *old = latest_jpeg;
+                            latest_jpeg = jpeg;
+                            jpeg = old;
+                            latest_len = used;
+                            xSemaphoreGive(lock);
+                            used = 0;
                         }
                     }
+                    prev = b;
                 }
-                esp_http_client_close(http);
-            } else {
-                ESP_LOGW(TAG, "HTTP open failed: %s", esp_err_to_name(open_err));
             }
-            esp_http_client_cleanup(http);
+            close(fd);
         }
         if (!atomic_load(&wanted)) break;
         report("Stream unavailable - reconnecting");
