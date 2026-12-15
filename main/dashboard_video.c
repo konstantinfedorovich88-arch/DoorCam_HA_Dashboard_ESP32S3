@@ -278,138 +278,32 @@ static void decoder_task(void *arg)
     for (;;) vTaskSuspend(NULL);
 }
 
+extern void dashboard_usb_video_request(bool enable);
+extern size_t dashboard_usb_video_read(uint8_t *dst,size_t cap);
 static void video_task(void *arg)
 {
     (void)arg;
-    ESP_LOGI(TAG, "RX worker started: internal=%u largest=%u PSRAM=%u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
-    uint8_t *jpeg = heap_caps_malloc(JPEG_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    uint8_t *chunk = heap_caps_malloc(4096, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    TaskHandle_t decoder_handle = NULL;
-    bool decoder_caps = false;
-    uint8_t *decoder_buffer = heap_caps_malloc(JPEG_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    latest_jpeg = heap_caps_malloc(JPEG_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    latest_len = 0;
-    if (!jpeg || !chunk) {
-        ESP_LOGE(TAG, "RX buffers failed: jpeg=%p chunk=%p", jpeg, chunk);
-        report("Not enough RX memory");
-        goto done;
-    }
-    bool async_decode = false;
-    if (decoder_buffer && latest_jpeg) {
-        atomic_store(&decoder_running, true);
-        BaseType_t created = pdFAIL;
-#if CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM && CONFIG_SPIRAM_XIP_FROM_PSRAM
-        created = xTaskCreatePinnedToCoreWithCaps(decoder_task, "video_decode", 8192,
-                                                 decoder_buffer, 3, &decoder_handle, 0,
-                                                 MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        decoder_caps = created == pdPASS;
-#endif
-        if (created != pdPASS) {
-            created = xTaskCreatePinnedToCore(decoder_task, "video_decode", 8192,
-                                              decoder_buffer, 3, &decoder_handle, 0);
+    uint8_t *jpeg=heap_caps_malloc(JPEG_CAP,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+    if(jpeg) {
+        report("Waiting for USB camera...");
+        dashboard_usb_video_request(true);
+        while(atomic_load(&wanted)) {
+            xSemaphoreTake(lock,portMAX_DELAY);
+            bool ready=!pending;
+            xSemaphoreGive(lock);
+            size_t n=ready?dashboard_usb_video_read(jpeg,JPEG_CAP):0;
+            if(n) {
+                atomic_fetch_add(&received,1);
+                decode(jpeg,n);
+            } else vTaskDelay(pdMS_TO_TICKS(10)?pdMS_TO_TICKS(10):1);
         }
-        if (created == pdPASS) {
-            ESP_LOGI(TAG, "Decoder stack: %s", decoder_caps ? "PSRAM" : "internal RAM");
-            decoder_buffer = NULL;
-            async_decode = true;
-        } else atomic_store(&decoder_running, false);
-    }
-    if (!async_decode) {
-        ESP_LOGW(TAG, "Decoder task unavailable: internal=%u largest=%u; using inline decode", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
-        heap_caps_free(decoder_buffer);
-        heap_caps_free(latest_jpeg);
-        decoder_buffer = latest_jpeg = NULL;
-    }
-    ESP_LOGI(TAG, "Decode mode: %s", async_decode ? "latest-frame mailbox" : "inline fallback");
-    bool probed = false;
-    while (atomic_load(&wanted)) {
-        dash_wifi_snapshot_t wifi;
-        dash_wifi_snapshot(&wifi);
-        if (!wifi.connected || !wifi.ip[0]) {
-            report("Waiting for Wi-Fi IPv4");
-            ESP_LOGW(TAG, "No Wi-Fi IPv4: %s", wifi.status);
-            vTaskDelay(pdMS_TO_TICKS(1000));
-            continue;
-        }
-        if (wifi.scanning) {
-            report("Waiting for Wi-Fi scan");
-            vTaskDelay(pdMS_TO_TICKS(500));
-            continue;
-        }
-        if (!probed) {
-            probed = true;
-            ESP_LOGI(TAG, "Configured video URL: %s", CONFIG_DASH_VIDEO_URL);
-
-        }
-        if (!atomic_load(&wanted)) break;
-        ESP_LOGI(TAG, "HTTP connect attempt from STA %s", wifi.ip);
-        report("Connecting...");
-        int fd = open_mjpeg();
-        if (fd >= 0) {
-            unsigned used = 0;
-            uint8_t prev = 0;
-            while (atomic_load(&wanted)) {
-                int n = recv(fd, chunk, 4096, 0);
-                if (n <= 0) { ESP_LOGW(TAG, "MJPEG read ended: n=%d errno=%d", n, errno); break; }
-                for (int i = 0; i < n && atomic_load(&wanted); ++i) {
-                    uint8_t b = chunk[i];
-                    if (!used) {
-                        if (prev == 0xff && b == 0xd8) {
-                            jpeg[0] = 0xff; jpeg[1] = 0xd8; used = 2;
-                        }
-                    } else if (used >= JPEG_CAP) {
-                        used = 0;
-                    } else {
-                        jpeg[used++] = b;
-                        if (prev == 0xff && b == 0xd9) {
-                            atomic_fetch_add(&received, 1);
-                            if (!async_decode) {
-                                xSemaphoreTake(lock, portMAX_DELAY);
-                                bool ready = !pending;
-                                xSemaphoreGive(lock);
-                                if (ready) decode(jpeg, used);
-                                else atomic_fetch_add(&replaced, 1);
-                                used = 0;
-                                prev = b;
-                                continue;
-                            }
-                            xSemaphoreTake(lock, portMAX_DELAY);
-                            if (latest_len) atomic_fetch_add(&replaced, 1);
-                            uint8_t *old = latest_jpeg;
-                            latest_jpeg = jpeg;
-                            jpeg = old;
-                            latest_len = used;
-                            xSemaphoreGive(lock);
-                            used = 0;
-                        }
-                    }
-                    prev = b;
-                }
-            }
-            close(fd);
-        }
-        if (!atomic_load(&wanted)) break;
-        report("Stream unavailable - reconnecting");
-        for (int i = 0; i < 10 && atomic_load(&wanted); ++i)
-            vTaskDelay(pdMS_TO_TICKS(100));
-    }
-done:
-    atomic_store(&wanted, false);
-    while (atomic_load(&decoder_running)) vTaskDelay(1);
-    if (decoder_handle) {
-        if (decoder_caps) vTaskDeleteWithCaps(decoder_handle);
-        else vTaskDelete(decoder_handle);
-    }
+    } else report("Not enough USB video memory");
+    dashboard_usb_video_request(false);
     close_fast_decoder();
-    heap_caps_free(decoder_buffer);
-    heap_caps_free(latest_jpeg);
-    latest_jpeg = NULL;
-    heap_caps_free(chunk);
     heap_caps_free(jpeg);
-    atomic_store(&rx_finished, true);
-    /* A task with a capability-allocated stack must be deleted externally.
-     * The LVGL timer reaps the suspended worker even after the panel closes. */
-    for (;;) vTaskSuspend(NULL);
+    atomic_store(&wanted,false);
+    atomic_store(&rx_finished,true);
+    for(;;) vTaskSuspend(NULL);
 }
 
 /* Called only by the LVGL task after lv_timer_handler has completed.
