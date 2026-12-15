@@ -107,12 +107,17 @@ static void dashboard_lvgl_task(void *arg)
     const size_t bytes = DISPLAY_W * DRAW_LINES * 2;
     /* Keep LVGL rendering out of PSRAM to avoid starving RGB DMA during Wi-Fi scans. */
     void *buf1 = heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    void *buf2 = heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    if (!buf1 || !buf2) {
+    /* Flush copies synchronously into the board framebuffer, so a second
+     * LVGL draw buffer cannot overlap rendering with DMA. Keep one in SRAM. */
+    void *buf2 = NULL;
+    if (!buf1) {
         ESP_LOGE(TAG, "LVGL draw buffer allocation failed");
         return;
     }
     lv_display_set_buffers(display, buf1, buf2, bytes, LV_DISPLAY_RENDER_MODE_PARTIAL);
+    ESP_LOGI(TAG, "LVGL single internal draw buffer: %u bytes; internal=%u largest=%u",
+             (unsigned)bytes, (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
     lv_display_set_flush_cb(display, lcd_flush);
     lv_timer_t *refr = lv_display_get_refr_timer(display);
     if (refr) lv_timer_set_period(refr, 33);
