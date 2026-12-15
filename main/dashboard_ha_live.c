@@ -102,7 +102,7 @@ static void ha_tx_task(void *arg)
         }
     }
 }
-static bool s_person_detected;
+extern bool dashboard_usb_person_detected(void);
 static char s_weather[96];
 static char s_forecast[64];
 static char s_daily[7][64];
@@ -165,11 +165,7 @@ bool dashboard_ha_watch_get(const char *id, char *out, unsigned capacity)
 
 bool dashboard_ha_person_detected(void)
 {
-    if (!s_mutex) return false;
-    xSemaphoreTake(s_mutex,portMAX_DELAY);
-    bool detected=s_snapshot.connected && s_person_detected;
-    xSemaphoreGive(s_mutex);
-    return detected;
+    return dashboard_usb_person_detected();
 }
 
 void dashboard_ha_live_snapshot(dashboard_ha_snapshot_t *out)
@@ -189,12 +185,7 @@ static void save_entity(const char *id, const char *state, const char *friendly,
         strncmp(id,"sensor.",7) && strncmp(id,"binary_sensor.",14) &&
         strncmp(id,"climate.",8) && strncmp(id,"weather.",8)) return;
     xSemaphoreTake(s_mutex,portMAX_DELAY);
-    if (!strcmp(id,"binary_sensor.doorcam_person_occupancy")) {
-        bool detected=!strcmp(state,"on");
-        if (detected!=s_person_detected)
-            ESP_LOGI(TAG,"DoorCam person: %s",state);
-        s_person_detected=detected;
-    }
+    /* Person alerts are sourced exclusively from USB. */
     for (unsigned k = 0; k < s_watched_count; ++k)
         if (!strcmp(s_watched[k].entity_id, id))
             snprintf(s_watched[k].state, sizeof(s_watched[k].state),
@@ -492,7 +483,6 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t event_id, void *e
     if (event_id==WEBSOCKET_EVENT_DISCONNECTED || event_id==WEBSOCKET_EVENT_ERROR) {
         xSemaphoreTake(s_mutex,portMAX_DELAY);
         s_snapshot.connected=false;
-        s_person_detected=false;
         for (unsigned i = 0; i < s_watched_count; ++i) s_watched[i].state[0] = 0;
         xSemaphoreGive(s_mutex);
     } else if (event_id==WEBSOCKET_EVENT_DATA && e && e->op_code==0x1) {
