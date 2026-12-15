@@ -73,6 +73,8 @@ static void dashboard_lvgl_task(void *arg)
         return;
     }
 
+    extern void dashboard_usb_start(void);
+    dashboard_usb_start();
     lv_init();
     /* Use aligned PSRAM pools below the TLSF single-block limit.
      * Keep successful pools allocated for the lifetime of LVGL. */
