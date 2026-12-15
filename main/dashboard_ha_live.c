@@ -520,8 +520,8 @@ esp_err_t dashboard_ha_live_start(void)
     if (!dashboard_ha_has_token()) return ESP_ERR_NOT_FOUND;
     s_mutex=xSemaphoreCreateMutex();
     if (!s_mutex) return ESP_ERR_NO_MEM;
-    s_message=malloc(HA_WS_MESSAGE_CAP);
-    if (!s_message) return ESP_ERR_NO_MEM;
+    s_message=heap_caps_malloc(HA_WS_MESSAGE_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!s_message) { vSemaphoreDelete(s_mutex); s_mutex=NULL; return ESP_ERR_NO_MEM; }
     esp_websocket_client_config_t cfg={
         .uri="ws://192.168.0.215:8123/api/websocket",
         .buffer_size=2048,
@@ -530,14 +530,25 @@ esp_err_t dashboard_ha_live_start(void)
         .task_stack=8192,
     };
     s_ws=esp_websocket_client_init(&cfg);
-    if (!s_ws) return ESP_FAIL;
-    esp_err_t err=esp_websocket_register_events(s_ws,WEBSOCKET_EVENT_ANY,ws_event,NULL);
-    if (err!=ESP_OK) return err;
-    if (xTaskCreate(ha_tx_task, "ha_tx", 4096, NULL, 5, &s_tx_task) != pdPASS)
-        return ESP_ERR_NO_MEM;
+    esp_err_t err=ESP_FAIL;
+    if (!s_ws) goto fail;
+    err=esp_websocket_register_events(s_ws,WEBSOCKET_EVENT_ANY,ws_event,NULL);
+    if (err!=ESP_OK) goto fail;
+    ESP_LOGI(TAG,"Before WS start: internal=%u largest=%u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
     err=esp_websocket_client_start(s_ws);
-    if (err==ESP_OK) s_started=true;
-    else { vTaskDelete(s_tx_task); s_tx_task = NULL; }
+    if (err!=ESP_OK) goto fail;
+    if (xTaskCreate(ha_tx_task, "ha_tx", 4096, NULL, 5, &s_tx_task) != pdPASS) {
+        esp_websocket_client_stop(s_ws);
+        err=ESP_ERR_NO_MEM;
+        goto fail;
+    }
+    s_started=true;
+    xTaskNotifyGive(s_tx_task);
+    return ESP_OK;
+fail:
+    if (s_ws) { esp_websocket_client_destroy(s_ws); s_ws=NULL; }
+    free(s_message); s_message=NULL;
+    /* Keep the mutex alive: UI readers may already have observed it. */
     return err;
 }
 
