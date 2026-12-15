@@ -7,10 +7,13 @@
 #include "tinyusb_cdc_acm.h"
 
 static const char *TAG = "DASH_USB";
-static char line[32];
+static char line[128];
 static size_t used;
 static bool overflow;
 static atomic_bool person;
+static unsigned test_packets, test_errors;
+static uint32_t test_hash;
+static TickType_t test_start;
 static atomic_uint last_ai_tick;
 bool dashboard_usb_person_detected(void)
 {
@@ -22,6 +25,7 @@ static void usb_event(tinyusb_event_t *event, void *arg)
     (void)arg;
     if (event->id == TINYUSB_EVENT_ATTACHED || event->id == TINYUSB_EVENT_DETACHED) {
         atomic_store(&person, false);
+        test_packets = test_errors = 0;
         used = 0;
         overflow = false;
         ESP_LOGI(TAG, "USB %s", event->id == TINYUSB_EVENT_ATTACHED ? "attached" : "detached");
@@ -42,6 +46,27 @@ static void rx(int itf, cdcacm_event_t *event)
                     size_t queued = tinyusb_cdcacm_write_queue(itf, pong, sizeof(pong)-1);
                     tinyusb_cdcacm_write_flush(itf, 0);
                     ESP_LOGI(TAG, "PING received; PONG queued=%u", (unsigned)queued);
+                }
+                else if (!overflow && !strcmp(line, "TEST:BEGIN")) {
+                    test_packets = test_errors = 0;
+                    test_hash = 0;
+                    test_start = xTaskGetTickCount();
+                } else if (!overflow && !strcmp(line, "TEST:END")) {
+                    unsigned ms = (unsigned)((xTaskGetTickCount()-test_start)*portTICK_PERIOD_MS);
+                    ESP_LOGI(TAG, "USB TEST packets=%u errors=%u hash=%08lx elapsed_ms=%u", test_packets, test_errors, (unsigned long)test_hash, ms);
+                    static const uint8_t done[] = "TEST:DONE\n";
+                    tinyusb_cdcacm_write_queue(itf, done, sizeof(done)-1);
+                    tinyusb_cdcacm_write_flush(itf, 0);
+                } else if (!overflow && !strncmp(line, "T:", 2)) {
+                    unsigned seq = test_packets++;
+                    if (used != 127) test_errors++;
+                    else {
+                        for (unsigned j=2; j<127; j++) {
+                            unsigned char expected = 'A'+((seq+j)%26);
+                            if ((unsigned char)line[j] != expected) test_errors++;
+                            test_hash = test_hash*31u+(unsigned char)line[j];
+                        }
+                    }
                 }
                 else if (!overflow && (!strcmp(line, "AI:1") || !strcmp(line, "AI:0"))) {
                     bool detected = line[3] == '1';
