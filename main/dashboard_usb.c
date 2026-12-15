@@ -3,6 +3,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_log.h"
+#include "esp_heap_caps.h"
 #include "tinyusb.h"
 #include "tinyusb_cdc_acm.h"
 
@@ -11,6 +12,31 @@ static char line[128];
 static size_t used;
 static bool overflow;
 static atomic_bool person;
+#define USB_JPEG_CAP (128*1024)
+static uint8_t *jpeg_buf;
+static atomic_bool video_wanted;
+static atomic_int jpeg_state; /* 0 idle, 1 assembling, 2 ready, 3 reader */
+static size_t jpeg_used;
+void dashboard_usb_video_request(bool enable)
+{
+    if(enable && !jpeg_buf) jpeg_buf=heap_caps_malloc(USB_JPEG_CAP,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+    atomic_store(&video_wanted,enable && jpeg_buf!=NULL);
+}
+size_t dashboard_usb_video_read(uint8_t *dst,size_t cap)
+{
+    int expected=2;
+    if(!atomic_compare_exchange_strong(&jpeg_state,&expected,3)) return 0;
+    size_t n=jpeg_used;
+    if(n<=cap) memcpy(dst,jpeg_buf,n); else n=0;
+    atomic_store(&jpeg_state,0);
+    return n;
+}
+static void video_request_reply(int itf)
+{
+    const uint8_t *msg=(const uint8_t *)(atomic_load(&video_wanted)?"VIDEO:1\n":"VIDEO:0\n");
+    tinyusb_cdcacm_write_queue(itf,msg,8);
+    tinyusb_cdcacm_write_flush(itf,0);
+}
 static unsigned test_packets, test_errors;
 static uint32_t test_hash;
 static TickType_t test_start;
@@ -25,6 +51,7 @@ static void usb_event(tinyusb_event_t *event, void *arg)
     (void)arg;
     if (event->id == TINYUSB_EVENT_ATTACHED || event->id == TINYUSB_EVENT_DETACHED) {
         atomic_store(&person, false);
+        int assembling=1; atomic_compare_exchange_strong(&jpeg_state,&assembling,0);
         test_packets = test_errors = 0;
         used = 0;
         overflow = false;
@@ -41,11 +68,35 @@ static void rx(int itf, cdcacm_event_t *event)
         for (size_t i = 0; i < n; ++i) {
             if (buf[i] == '\n') {
                 line[used] = 0;
-                if (!overflow && strcmp(line, "PING") == 0) {
+                if (!overflow && !strcmp(line,"JBEGIN")) {
+                    int state=atomic_load(&jpeg_state);
+                    if(atomic_load(&video_wanted) && (state==0 || state==1 || state==2) &&
+                       atomic_compare_exchange_strong(&jpeg_state,&state,1)) jpeg_used=0;
+                } else if (!overflow && used>=2 && line[0]=='J' && line[1]==':') {
+                    if(atomic_load(&jpeg_state)==1) {
+                        for(size_t j=2;j<used;j++) {
+                            uint8_t b=(uint8_t)line[j];
+                            if(b==125) {
+                                if(++j>=used) {atomic_store(&jpeg_state,0);break;}
+                                b=(uint8_t)line[j]^32;
+                            }
+                            if(jpeg_used>=USB_JPEG_CAP) {atomic_store(&jpeg_state,0);break;}
+                            jpeg_buf[jpeg_used++]=b;
+                        }
+                    }
+                } else if (!overflow && !strcmp(line,"JEND")) {
+                    if(atomic_load(&jpeg_state)==1) {
+                        if(jpeg_used>=4 && jpeg_buf[0]==255 && jpeg_buf[1]==216 &&
+                           jpeg_buf[jpeg_used-2]==255 && jpeg_buf[jpeg_used-1]==217)
+                            atomic_store(&jpeg_state,2);
+                        else atomic_store(&jpeg_state,0);
+                    }
+                } else if (!overflow && strcmp(line, "PING") == 0) {
                     static const uint8_t pong[] = "PONG\n";
                     size_t queued = tinyusb_cdcacm_write_queue(itf, pong, sizeof(pong)-1);
                     tinyusb_cdcacm_write_flush(itf, 0);
                     ESP_LOGI(TAG, "PING received; PONG queued=%u", (unsigned)queued);
+                    video_request_reply(itf);
                 }
                 else if (!overflow && !strcmp(line, "TEST:BEGIN")) {
                     test_packets = test_errors = 0;
@@ -75,7 +126,7 @@ static void rx(int itf, cdcacm_event_t *event)
                         ESP_LOGI(TAG, "USB AI person=%d", detected);
                     const uint8_t *ack = (const uint8_t *)(detected ? "ACK:1\n" : "ACK:0\n");
                     tinyusb_cdcacm_write_queue(itf, ack, 6);
-                    tinyusb_cdcacm_write_flush(itf, 0);
+                    video_request_reply(itf);
                 }
                 used = 0;
                 overflow = false;
