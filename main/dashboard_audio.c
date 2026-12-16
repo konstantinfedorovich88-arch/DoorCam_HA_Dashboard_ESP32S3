@@ -76,7 +76,7 @@ static void audio_task(void *arg)
         for (unsigned i = 0; i < BLOCK; ++i) {
             unsigned phase = (pos+i) % 32;
             int32_t tone = phase < 16 ? (int32_t)phase*1024-8192 : 24576-(int32_t)phase*1024;
-            int32_t v = clip((record_test ? record[pos+i] : tone) * (int)volume * 3 / 200);
+            int32_t v = clip((record_test ? record[pos+i] : tone) * (int)volume * 3 / 100);
             block[2*i] = block[2*i+1] = v * 65536;
         }
         size_t n = 0;
