@@ -212,6 +212,25 @@ static void sound_mic_changed(lv_event_t *e)
     sound_settings_save();
 }
 
+extern bool dashboard_audio_start(bool mic, unsigned vol, unsigned mic_gain);
+extern int dashboard_audio_status(void);
+extern int dashboard_audio_peak(void);
+static lv_obj_t *sound_test_label;
+static void sound_test_click(lv_event_t *e)
+{
+    dashboard_audio_start((uintptr_t)lv_event_get_user_data(e)!=0, sound_volume, sound_mic);
+}
+static void sound_test_tick(lv_timer_t *t)
+{
+    (void)t;
+    if (!sound_test_label || lv_obj_is_hidden(settings_sound_page)) return;
+    int st=dashboard_audio_status();
+    if(st==2) lv_label_set_text_fmt(sound_test_label,"Запись 5 с: %d%%",dashboard_audio_peak()*100/32768);
+    else {
+        const char *msg=st==1?"Тест динамика":st==3?"Воспроизведение":st==4?"Тест завершён":st==5?"Ошибка I2S (см. журнал)":"Готово к тесту";
+        if(strcmp(lv_label_get_text(sound_test_label),msg)) lv_label_set_text(sound_test_label,msg);
+    }
+}
 static void sound_settings_open(lv_event_t *e)
 {
     (void)e;
@@ -1289,11 +1308,19 @@ void create_screen_door_cam() {
             lv_slider_set_range(mic_slider, 0, 100);
             lv_slider_set_value(mic_slider, sound_mic, LV_ANIM_OFF);
             lv_obj_add_event_cb(mic_slider, sound_mic_changed, LV_EVENT_VALUE_CHANGED, NULL);
-            lv_obj_t *sound_note = home_label(settings_sound_page,
-                "Настройки сохранены. Аудиомодуль пока не подключён.",
-                12, 300, &ui_font_roboto, 0x94a9c2);
-            lv_obj_set_width(sound_note, 410);
-            lv_label_set_long_mode(sound_note, LV_LABEL_LONG_WRAP);
+            for (unsigned i=0;i<2;++i) {
+                lv_obj_t *b=lv_button_create(settings_sound_page);
+                lv_obj_set_pos(b, 12+i*210, 275);
+                lv_obj_set_size(b, 200, 45);
+                lv_obj_add_event_cb(b, sound_test_click, LV_EVENT_CLICKED, (void *)(uintptr_t)i);
+                lv_obj_t *l=lv_label_create(b);
+                lv_obj_set_style_text_font(l, &ui_font_roboto, 0);
+                lv_label_set_text(l, i ? "Тест микрофона" : "Тест динамика");
+                lv_obj_center(l);
+            }
+            sound_test_label=home_label(settings_sound_page, "Готово к тесту", 12, 340, &ui_font_roboto, 0x94a9c2);
+            lv_obj_set_width(sound_test_label, 410);
+            lv_timer_create(sound_test_tick, 200, NULL);
 
             settings_ha_page = lv_obj_create(parent_obj);
             lv_obj_set_pos(settings_ha_page, 170, 25);
