@@ -72,11 +72,35 @@ static void audio_task(void *arg)
         if ((err = i2s_channel_enable(tx)) != ESP_OK) goto done;
         tx_on = true;
     }
+    int32_t prev_in = 0, hp = 0;
+    int32_t envelope = 0;
+    unsigned agc_q8 = 256;
     for (unsigned pos = 0; pos < (record_test ? SAMPLES : RATE); pos += BLOCK) {
         for (unsigned i = 0; i < BLOCK; ++i) {
             unsigned phase = (pos+i) % 32;
             int32_t tone = phase < 16 ? (int32_t)phase*1024-8192 : 24576-(int32_t)phase*1024;
-            int32_t v = clip((record_test ? record[pos+i] : tone) * (int)volume * 3 / 100);
+            int32_t sample = tone;
+            if (record_test) {
+                int32_t in = record[pos+i];
+                hp = in - prev_in + hp * 248 / 256;
+                prev_in = in;
+                sample = hp;
+                int32_t mag = abs(sample);
+                if (mag > envelope) envelope = mag;
+                else envelope -= (envelope + 1023) / 1024;
+                unsigned target = envelope > 256 ? (unsigned)(4096 * 256 / envelope) : 256;
+                if (target < 256) target = 256;
+                if (target > 1024) target = 1024;
+                if (target < agc_q8) agc_q8 -= (agc_q8 - target + 15) / 16;
+                else agc_q8 += (target - agc_q8 + 1023) / 1024;
+                sample = sample * (int32_t)agc_q8 / 256;
+            }
+            int32_t driven = sample * 6;
+            int32_t mag = abs(driven);
+            /* Soft knee above 50% full scale; 4:1 compression. */
+            if (mag > 16384) mag = 16384 + (mag - 16384) / 4;
+            if (mag > 30000) mag = 30000;
+            int32_t v = (driven < 0 ? -mag : mag) * (int)volume / 100;
             block[2*i] = block[2*i+1] = v * 65536;
         }
         size_t n = 0;
