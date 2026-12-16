@@ -34,7 +34,8 @@ static const char *TAG = "DASH_VIDEO";
 static lv_obj_t *panel, *image, *status, *back_button;
 static lv_obj_t *call_title, *answer_button, *reject_button, *reject_text;
 static unsigned call_id, ignored_id;
-static bool answered, active_call;
+static bool answered, active_call,call_audio_ready;
+static uint32_t call_audio_started;
 static lv_obj_t *mic_button,*mic_label;
 static unsigned manual_id,manual_seq,manual_ui_state;
 static uint32_t manual_started;
@@ -45,6 +46,7 @@ static lv_obj_t *call_button(const char *,int,uint32_t,lv_event_cb_t,lv_obj_t **
 extern void dashboard_screen_touch_activity(void);
 extern void dashboard_sound_get(unsigned *vol,unsigned *mic);
 extern void dashboard_audio_stream_set(unsigned mode,unsigned vol,unsigned mic_gain);
+extern int dashboard_audio_stream_state(void);
 
 static lv_timer_t *timer;
 static SemaphoreHandle_t lock;
@@ -472,7 +474,7 @@ static void close_player(lv_event_t *event)
         ignored_id=call_id;
         ESP_LOGI(TAG,"Call ended id=%u",call_id);
     }
-    call_id=0;answered=active_call=false;
+    call_id=0;answered=active_call=call_audio_ready=false;
     dashboard_audio_stream_set(0,0,0);
     dashboard_usb_video_request(false);
     atomic_store(&wanted, false);
@@ -577,6 +579,10 @@ static void call_answer(lv_event_t *event)
 {
     (void)event;
     if(!call_id || answered)return;
+    if(dashboard_audio_stream_state()<0){
+        lv_label_set_text(call_title,"Ошибка звука");
+        return;
+    }
     answered=true;
     dashboard_usb_call_reply(call_id,true);
     lv_obj_set_hidden(answer_button,true);
@@ -611,7 +617,7 @@ void dashboard_video_call_poll(void)
         dashboard_screen_touch_activity();
         if(!panel)dashboard_video_open(NULL);
         if(panel) {
-            call_id=id;answered=active_call=false;
+            call_id=id;answered=active_call=call_audio_ready=false;
             lv_obj_set_hidden(back_button,true);
             lv_obj_set_hidden(status,true);
             if(mic_button)lv_obj_set_hidden(mic_button,true);
@@ -625,25 +631,43 @@ void dashboard_video_call_poll(void)
             ESP_LOGI(TAG,"Incoming call id=%u",id);
         }
     }
+    int audio_state=dashboard_audio_stream_state();
     if(call_id && answered && st==2 && id==call_id && !active_call){
         active_call=true;
-        lv_label_set_text(call_title,"Разговор");
-        ESP_LOGI(TAG,"Call connected id=%u",id);
+        call_audio_started=lv_tick_get();
+        lv_label_set_text(call_title,"Подключение звука");
+        ESP_LOGI(TAG,"Call remote connected id=%u",id);
+    }
+    if(call_id && active_call){
+        if(audio_state<0 || (!call_audio_ready && lv_tick_elaps(call_audio_started)>=4000)){
+            ESP_LOGE(TAG,"Call audio unavailable id=%u state=%d",call_id,audio_state);
+            close_player(NULL);
+        }else if(audio_state==3 && !call_audio_ready){
+            call_audio_ready=true;
+            lv_label_set_text(call_title,"Разговор");
+            ESP_LOGI(TAG,"Call duplex ready id=%u",id);
+        }
     }
     if(manual_id){
         unsigned state=dashboard_usb_manual_talk_state(manual_id);
         if(!panel || call_id || !atomic_load(&wanted))manual_stop(false);
+        else if(audio_state<0)manual_stop(true);
         else if(state==DC_TALK_ON){
             if(!manual_active){
-                manual_active=true;
+                manual_active=true; /* P4 has accepted; request local duplex next. */
+                manual_started=lv_tick_get();
+            }
+            if(audio_state==3 && manual_ui_state!=2){
                 manual_ui_state=2;
                 lv_label_set_text(mic_label,"Микрофон: вкл");
                 lv_obj_set_style_bg_color(mic_button,lv_color_hex(0x16803f),0);
-                ESP_LOGI(TAG,"Manual talk active id=%u",manual_id);
-            }
+                ESP_LOGI(TAG,"Manual talk duplex ready id=%u",manual_id);
+            }else if(audio_state!=3 && lv_tick_elaps(manual_started)>=4000)manual_stop(true);
         } else if(state==DC_TALK_DENIED || manual_active || lv_tick_elaps(manual_started)>=4000){
             manual_stop(true);
         }
+    }else if(panel && !call_id && mic_button && audio_state==-1 && manual_ui_state!=3){
+        manual_stop(true);
     }
     unsigned vol,mic;dashboard_sound_get(&vol,&mic);
     unsigned mode=panel?(call_id?(active_call?3:answered?1:2):manual_active?3:1):0;
@@ -675,7 +699,8 @@ static void manual_toggle(lv_event_t *event)
         dashboard_audio_stream_set(1,vol,mic);
         return;
     }
-    if(!atomic_load(&wanted) || !dashboard_usb_call_connected() || (dashboard_usb_call_state()&3)){
+    if(!atomic_load(&wanted) || !dashboard_usb_call_connected() || (dashboard_usb_call_state()&3) ||
+       dashboard_audio_stream_state()==-1){
         manual_stop(true);return;
     }
     manual_seq=(manual_seq+1)&DC_TALK_ID_MAX;

@@ -182,6 +182,10 @@ static void dashboard_lvgl_task(void *arg)
         vTaskDelay(pdMS_TO_TICKS(10));
     }
     ESP_LOGI(TAG, "RGB diagnostic: splash at 10 seconds, Wi-Fi still OFF; starting network next");
+    /* LCD and USB have their reservations; reserve I2S before Wi-Fi/HA
+     * fragment the remaining DMA-capable internal heap. */
+    extern void dashboard_audio_init(void);
+    dashboard_audio_init();
     dashboard_start_network();
     ui_init();
     if (lv_screen_active() != splash) lv_obj_delete(splash);
