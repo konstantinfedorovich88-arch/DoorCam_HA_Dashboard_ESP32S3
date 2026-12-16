@@ -57,7 +57,7 @@ static void audio_task(void *arg)
             if (err != ESP_OK || n != sizeof(block)) { if (err == ESP_OK) err = ESP_FAIL; goto done; }
             int p = 0;
             for (unsigned i = 0; i < BLOCK; ++i) {
-                int16_t v = clip((block[2*i] / 65536) * (int)gain / 50);
+                int16_t v = clip((block[2*i] / 65536) * (int)gain / 10);
                 record[pos+i] = v;
                 int a = abs((int)v); if (a > p) p = a;
             }
@@ -75,7 +75,7 @@ static void audio_task(void *arg)
     for (unsigned pos = 0; pos < (record_test ? SAMPLES : RATE); pos += BLOCK) {
         for (unsigned i = 0; i < BLOCK; ++i) {
             unsigned phase = (pos+i) % 32;
-            int32_t tone = phase < 16 ? (int32_t)phase*256-2048 : 6144-(int32_t)phase*256;
+            int32_t tone = phase < 16 ? (int32_t)phase*1024-8192 : 24576-(int32_t)phase*1024;
             int32_t v = (record_test ? record[pos+i] : tone) * (int)volume / 100;
             block[2*i] = block[2*i+1] = v * 65536;
         }
