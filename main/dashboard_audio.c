@@ -26,6 +26,8 @@ static void audio_task(void *arg)
     bool tx_on = false, rx_on = false;
     int16_t *record = NULL;
     int32_t block[BLOCK * 2];
+    int max_peak = 0;
+    static const int32_t silence[BLOCK * 2] = {0};
     esp_err_t err;
     i2s_chan_config_t ch = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
     ch.dma_desc_num = 3;
@@ -44,8 +46,13 @@ static void audio_task(void *arg)
         if (!record) { err = ESP_ERR_NO_MEM; goto done; }
         if ((err = i2s_channel_enable(rx)) != ESP_OK) goto done;
         rx_on = true;
+        if ((err = i2s_channel_enable(tx)) != ESP_OK) goto done;
+        tx_on = true;
         for (unsigned pos = 0; pos < SAMPLES; pos += BLOCK) {
             size_t n = 0;
+            err = i2s_channel_write(tx, silence, sizeof(silence), &n, 500);
+            if (err != ESP_OK || n != sizeof(silence)) { if (err == ESP_OK) err = ESP_FAIL; goto done; }
+            n = 0;
             err = i2s_channel_read(rx, block, sizeof(block), &n, 500);
             if (err != ESP_OK || n != sizeof(block)) { if (err == ESP_OK) err = ESP_FAIL; goto done; }
             int p = 0;
@@ -55,13 +62,16 @@ static void audio_task(void *arg)
                 int a = abs((int)v); if (a > p) p = a;
             }
             atomic_store(&peak, p);
+            if (p > max_peak) max_peak = p;
         }
         i2s_channel_disable(rx); rx_on = false;
         atomic_store(&status, 3);
-        vTaskDelay(pdMS_TO_TICKS(200));
+        ESP_LOGI("DASH_AUDIO", "recorded=%u max_peak=%d", (unsigned)SAMPLES, max_peak);
     }
-    if ((err = i2s_channel_enable(tx)) != ESP_OK) goto done;
-    tx_on = true;
+    if (!tx_on) {
+        if ((err = i2s_channel_enable(tx)) != ESP_OK) goto done;
+        tx_on = true;
+    }
     for (unsigned pos = 0; pos < (record_test ? SAMPLES : RATE); pos += BLOCK) {
         for (unsigned i = 0; i < BLOCK; ++i) {
             unsigned phase = (pos+i) % 32;
@@ -81,7 +91,7 @@ done:
     if (rx) i2s_del_channel(rx);
     if (tx) i2s_del_channel(tx);
     free(record);
-    ESP_LOGI("DASH_AUDIO", "test=%s result=%s peak=%d", record_test?"record":"tone", esp_err_to_name(err), atomic_load(&peak));
+    ESP_LOGI("DASH_AUDIO", "test=%s result=%s peak=%d", record_test?"record":"tone", esp_err_to_name(err), max_peak);
     atomic_store(&status, err == ESP_OK ? 4 : 5);
     vTaskDelete(NULL);
 }
