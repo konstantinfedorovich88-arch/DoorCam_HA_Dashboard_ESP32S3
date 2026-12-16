@@ -13,3 +13,6 @@ void dashboard_usb_audio_clear(void);
 uint32_t dashboard_usb_call_state(void);
 void dashboard_usb_call_reply(unsigned id,bool accept);
 bool dashboard_usb_call_connected(void);
+/* Manual talk, independent of a physical incoming call. */
+void dashboard_usb_manual_talk(unsigned id,bool enable);
+unsigned dashboard_usb_manual_talk_state(unsigned id); /* 0 pending/off, 1 confirmed, 2 denied/lost */

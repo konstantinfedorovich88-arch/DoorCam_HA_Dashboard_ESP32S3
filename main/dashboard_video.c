@@ -1,5 +1,6 @@
 #include "dashboard_video.h"
 #include "dashboard_usb.h"
+#include "doorcam_talk_wire.h"
 #include "eez_ui/fonts.h"
 #include "dashboard_wifi.h"
 #include "dashboard_board.h"
@@ -34,6 +35,13 @@ static lv_obj_t *panel, *image, *status, *back_button;
 static lv_obj_t *call_title, *answer_button, *reject_button, *reject_text;
 static unsigned call_id, ignored_id;
 static bool answered, active_call;
+static lv_obj_t *mic_button,*mic_label;
+static unsigned manual_id,manual_seq,manual_ui_state;
+static uint32_t manual_started;
+static bool manual_active;
+static void manual_toggle(lv_event_t *event);
+static void manual_stop(bool failed);
+static lv_obj_t *call_button(const char *,int,uint32_t,lv_event_cb_t,lv_obj_t **);
 extern void dashboard_screen_touch_activity(void);
 extern void dashboard_sound_get(unsigned *vol,unsigned *mic);
 extern void dashboard_audio_stream_set(unsigned mode,unsigned vol,unsigned mic_gain);
@@ -458,6 +466,7 @@ static void close_player(lv_event_t *event)
 {
     (void)event;
     if(!panel)return;
+    manual_stop(false);
     if(call_id){
         dashboard_usb_call_reply(call_id,false);
         ignored_id=call_id;
@@ -471,6 +480,7 @@ static void close_player(lv_event_t *event)
     lv_obj_delete(panel);
     panel = image = status = back_button = NULL;
     call_title=answer_button=reject_button=reject_text=NULL;
+    mic_button=mic_label=NULL;
     direct_valid = direct_dirty = false;
     /* Replace the video rectangle in both physical buffers on return. */
     lv_obj_invalidate(lv_screen_active());
@@ -506,12 +516,18 @@ void dashboard_video_open(lv_event_t *event)
     lv_obj_set_hidden(image, true);
     status = lv_label_create(panel);
     lv_obj_set_style_text_color(status, lv_color_white(), 0);
-    lv_obj_align(status, LV_ALIGN_TOP_MID, 30, 20);
+    lv_obj_align(status, LV_ALIGN_TOP_MID, 0, 20);
     if (!decoded || !displayed) {
         ESP_LOGE(TAG, "Cannot allocate RGB565 buffers");
         lv_label_set_text(status, "Not enough PSRAM");
         return;
     }
+    mic_button=call_button("Микрофон: выкл",602,0x34465b,manual_toggle,&mic_label);
+    lv_obj_set_width(mic_button,190);
+    lv_obj_set_width(status,420);
+    lv_obj_set_style_text_align(status,LV_TEXT_ALIGN_CENTER,0);
+    lv_label_set_long_mode(status,LV_LABEL_LONG_DOT);
+    manual_id=0;manual_active=false;manual_ui_state=0;
     pending = false;
     fast_disabled = false;
     fast_failures = 0;
@@ -591,12 +607,14 @@ void dashboard_video_call_poll(void)
         close_player(NULL);
     }
     if(st==1 && id && id!=ignored_id && !call_id) {
+        manual_stop(false);
         dashboard_screen_touch_activity();
         if(!panel)dashboard_video_open(NULL);
         if(panel) {
             call_id=id;answered=active_call=false;
             lv_obj_set_hidden(back_button,true);
             lv_obj_set_hidden(status,true);
+            if(mic_button)lv_obj_set_hidden(mic_button,true);
             call_title=lv_label_create(panel);
             lv_obj_set_style_text_font(call_title,&ui_font_roboto,0);
             lv_obj_set_style_text_color(call_title,lv_color_white(),0);
@@ -612,7 +630,62 @@ void dashboard_video_call_poll(void)
         lv_label_set_text(call_title,"Разговор");
         ESP_LOGI(TAG,"Call connected id=%u",id);
     }
+    if(manual_id){
+        unsigned state=dashboard_usb_manual_talk_state(manual_id);
+        if(!panel || call_id || !atomic_load(&wanted))manual_stop(false);
+        else if(state==DC_TALK_ON){
+            if(!manual_active){
+                manual_active=true;
+                manual_ui_state=2;
+                lv_label_set_text(mic_label,"Микрофон: вкл");
+                lv_obj_set_style_bg_color(mic_button,lv_color_hex(0x16803f),0);
+                ESP_LOGI(TAG,"Manual talk active id=%u",manual_id);
+            }
+        } else if(state==DC_TALK_DENIED || manual_active || lv_tick_elaps(manual_started)>=4000){
+            manual_stop(true);
+        }
+    }
     unsigned vol,mic;dashboard_sound_get(&vol,&mic);
-    unsigned mode=panel?(call_id?(active_call?3:answered?1:2):1):0;
+    unsigned mode=panel?(call_id?(active_call?3:answered?1:2):manual_active?3:1):0;
     dashboard_audio_stream_set(mode,vol,mic);
 }
+
+static void manual_stop(bool failed)
+{
+    if(manual_id){
+        dashboard_usb_manual_talk(manual_id,false);
+        ESP_LOGI(TAG,"Manual talk stopped id=%u failed=%d",manual_id,failed);
+    }
+    manual_id=0;manual_active=false;
+    unsigned next=failed?3:0;
+    if(mic_button && mic_label && manual_ui_state!=next){
+        lv_label_set_text(mic_label,failed?"Недоступно":"Микрофон: выкл");
+        lv_obj_set_style_bg_color(mic_button,lv_color_hex(failed?0xb83232:0x34465b),0);
+    }
+    manual_ui_state=next;
+}
+
+static void manual_toggle(lv_event_t *event)
+{
+    (void)event;
+    if(!panel || call_id)return;
+    if(manual_id){
+        manual_stop(false);
+        unsigned vol,mic;dashboard_sound_get(&vol,&mic);
+        dashboard_audio_stream_set(1,vol,mic);
+        return;
+    }
+    if(!atomic_load(&wanted) || !dashboard_usb_call_connected() || (dashboard_usb_call_state()&3)){
+        manual_stop(true);return;
+    }
+    manual_seq=(manual_seq+1)&DC_TALK_ID_MAX;
+    if(!manual_seq)manual_seq=1;
+    manual_id=manual_seq;
+    manual_started=lv_tick_get();
+    manual_ui_state=1;
+    dashboard_usb_manual_talk(manual_id,true);
+    lv_label_set_text(mic_label,"Соединение...");
+    lv_obj_set_style_bg_color(mic_button,lv_color_hex(0xb7791f),0);
+    ESP_LOGI(TAG,"Manual talk requested id=%u",manual_id);
+}
+

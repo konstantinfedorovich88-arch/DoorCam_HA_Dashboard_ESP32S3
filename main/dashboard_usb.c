@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "dashboard_usb.h"
+#include "doorcam_talk_wire.h"
 #include <stdatomic.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -42,6 +43,7 @@ static atomic_bool attached, pong_pending, test_reply;
 static atomic_int ack_pending = -1;
 /* Packed id/state: low 2 bits state, upper bits id. */
 static atomic_uint call_state, call_tick, call_reply, reply_tick;
+static atomic_uint manual_request,manual_request_tick,manual_reply,manual_reply_tick;
 bool dashboard_usb_call_connected(void) { return atomic_load(&attached); }
 uint32_t dashboard_usb_call_state(void)
 {
@@ -53,6 +55,24 @@ void dashboard_usb_call_reply(unsigned id,bool accept)
 {
     atomic_store(&reply_tick,xTaskGetTickCount());
     atomic_store(&call_reply,(id<<2)|(accept?1U:2U));
+}
+void dashboard_usb_manual_talk(unsigned id,bool enable)
+{
+    if(!id || id>DC_TALK_ID_MAX)return;
+    atomic_store(&manual_request_tick,xTaskGetTickCount());
+    if(enable)atomic_store(&manual_reply,0);
+    atomic_store(&manual_request,dc_talk_pack(id,enable?DC_TALK_ON:DC_TALK_STOPPED));
+    if(audio_out)xQueueReset(audio_out);
+}
+unsigned dashboard_usb_manual_talk_state(unsigned id)
+{
+    if(!id || !atomic_load(&attached) ||
+       atomic_load(&manual_request)!=dc_talk_pack(id,DC_TALK_ON))return DC_TALK_DENIED;
+    unsigned reply=atomic_load(&manual_reply);
+    if(dc_talk_id(reply)!=id)return DC_TALK_STOPPED;
+    if((TickType_t)(xTaskGetTickCount()-atomic_load(&manual_reply_tick))>=pdMS_TO_TICKS(4000))
+        return DC_TALK_DENIED;
+    return dc_talk_state(reply);
 }
 static void push_latest(QueueHandle_t q,const void *data)
 {
@@ -69,7 +89,11 @@ void dashboard_usb_audio_clear(void) { if(audio_in)xQueueReset(audio_in); if(aud
 static bool mic_allowed(void)
 {
     unsigned s=dashboard_usb_call_state(),r=atomic_load(&call_reply);
-    return (s&3)==2 && (r&3)==1 && (s>>2)==(r>>2);
+    if((s&3)==2 && (r&3)==1 && (s>>2)==(r>>2))return true;
+    if(s&3)return false; /* A physical call always overrides manual talk. */
+    unsigned manual=atomic_load(&manual_request);
+    return atomic_load(&video_wanted) && dc_talk_state(manual)==DC_TALK_ON &&
+           dashboard_usb_manual_talk_state(dc_talk_id(manual))==DC_TALK_ON;
 }
 void dashboard_usb_audio_send(const int16_t *pcm) { if(mic_allowed())push_latest(audio_out,pcm); }
 
@@ -79,12 +103,12 @@ static void tx_worker(void *arg)
 {
     (void)arg;
     uint8_t packet[128]; size_t pos=0,len=0;
-    TickType_t last_video=0,last_call=0;
+    TickType_t last_video=0,last_call=0,last_manual=0;
     bool last_wanted=false;
-    unsigned last_reply=0;
+    unsigned last_reply=0,last_manual_request=0;
     for(;;) {
         if (!atomic_load(&attached)) {
-            pos=len=0;last_reply=0;last_wanted=false;last_video=last_call=0;
+            pos=len=0;last_reply=last_manual_request=0;last_wanted=false;last_video=last_call=last_manual=0;
             vTaskDelay(pdMS_TO_TICKS(20));continue;
         }
         TickType_t now=xTaskGetTickCount();
@@ -96,6 +120,12 @@ static void tx_worker(void *arg)
             if((reply&3)==2 && now-atomic_load(&reply_tick)>=pdMS_TO_TICKS(4000)){
                 atomic_compare_exchange_strong(&call_reply,&reply,0);
                 reply=atomic_load(&call_reply);
+            }
+            unsigned manual=atomic_load(&manual_request);
+            if(dc_talk_id(manual) && dc_talk_state(manual)==DC_TALK_STOPPED &&
+               now-atomic_load(&manual_request_tick)>=pdMS_TO_TICKS(4000)){
+                atomic_compare_exchange_strong(&manual_request,&manual,0);
+                manual=atomic_load(&manual_request);
             }
             int ack=-1;
             if(atomic_exchange(&pong_pending,false)) {
@@ -109,6 +139,11 @@ static void tx_worker(void *arg)
             } else if(video!=last_wanted || (video && now-last_video>=pdMS_TO_TICKS(500))) {
                 len=snprintf((char*)packet,sizeof(packet),"VIDEO:%d\n",video?1:0);
                 last_wanted=video;last_video=now;
+            } else if(dc_talk_id(manual) &&
+                (manual!=last_manual_request || now-last_manual>=pdMS_TO_TICKS(500))) {
+                len=snprintf((char*)packet,sizeof(packet),"TALK:%u:%u\n",
+                    dc_talk_id(manual),dc_talk_state(manual));
+                last_manual=now;last_manual_request=manual;
             } else if(atomic_exchange(&test_reply,false)) {
                 memcpy(packet,"TEST:DONE\n",10);len=10;
             } else {
@@ -143,6 +178,7 @@ static void usb_event(tinyusb_event_t *event, void *arg)
         atomic_store(&person, false);
         atomic_store(&attached,event->id==TINYUSB_EVENT_ATTACHED);
         atomic_store(&call_state,0); atomic_store(&call_reply,0);
+        atomic_store(&manual_request,0);atomic_store(&manual_reply,0);
         dashboard_usb_audio_clear();
         int assembling=1; atomic_compare_exchange_strong(&jpeg_state,&assembling,0);
         test_packets = test_errors = 0;
@@ -165,6 +201,13 @@ static void rx(int itf, cdcacm_event_t *event)
                 if (!overflow && used==114 && line[0]=='A' && line[1]==':') {
                     int16_t pcm[DC_AUDIO_SAMPLES];
                     if(atomic_load(&video_wanted) && dc_audio_decode(line,used,pcm))push_latest(audio_in,pcm);
+                } else if(!overflow && !strncmp(line,"TALK:",5)){
+                    unsigned reply;
+                    if(dc_talk_parse(line,DC_TALK_DENIED,&reply) &&
+                       dc_talk_id(reply)==dc_talk_id(atomic_load(&manual_request))){
+                        atomic_store(&manual_reply_tick,xTaskGetTickCount());
+                        atomic_store(&manual_reply,reply);
+                    }
                 } else if(!overflow && (!strncmp(line,"RING:",5) || !strncmp(line,"ACTIVE:",7) || !strncmp(line,"END:",4))) {
                     unsigned st=line[0]=='R'?1:line[0]=='A'?2:0;
                     char *end=NULL;
@@ -172,6 +215,11 @@ static void rx(int itf, cdcacm_event_t *event)
                     if(id && id<=0x3fffffff && end && !*end) {
                         atomic_store(&call_tick,xTaskGetTickCount());
                         atomic_store(&call_state,((unsigned)id<<2)|st);
+                        if(st){
+                            unsigned manual=atomic_load(&manual_request);
+                            if(dc_talk_state(manual)==DC_TALK_ON)
+                                dashboard_usb_manual_talk(dc_talk_id(manual),false);
+                        }
                     }
                 } else if (!overflow && !strcmp(line,"JBEGIN")) {
                     int state=atomic_load(&jpeg_state);
