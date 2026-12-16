@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "dashboard_usb.h"
+#include "doorcam_feedback.h"
 
 static atomic_int status; /* 0 idle, 1 tone, 2 record, 3 playback, 4 done, 5 error */
 static atomic_int peak;
@@ -25,6 +26,7 @@ static unsigned volume, gain;
 static bool record_test;
 #define RATE 16000
 #define BLOCK 160
+_Static_assert(BLOCK==DC_FB_BLOCK,"Feedback block size must match USB speech");
 #define SAMPLES (RATE * 5)
 #define DMA_FRAME 80
 #define DMA_DESC 4
@@ -197,7 +199,8 @@ static void stream_task(void *arg)
     int16_t pcm[BLOCK];
     unsigned previous=0, phase=0, underruns=0, capture_clips=0, played=0, sent=0;
     int32_t prev=0,hp=0,env=0;
-    unsigned agc=256;
+    unsigned agc=256,ramp_q8=0;
+    dc_feedback_t feedback;dc_feedback_init(&feedback);
     esp_err_t err=ESP_OK;
     if(!atomic_load(&stream_mode))goto done;
     err=audio_prepare();
@@ -225,6 +228,13 @@ static void stream_task(void *arg)
         if(!got){memset(pcm,0,sizeof(pcm));if(buffered){underruns++;buffered=false;}}
         else played++;
         unsigned vol=atomic_load(&stream_volume);
+        unsigned old_cut=feedback.gain_q8;
+        unsigned cut=dc_feedback_update(&feedback,pcm,got&&vol>0);
+        if(cut<old_cut && old_cut>64)
+            ESP_LOGW("DASH_AUDIO","Acoustic feedback suppressed: bin=%u gain_pct=%u",
+                feedback.last_bin,cut*100/DC_FB_FULL);
+        if(ramp_q8<256)ramp_q8+=16; /* Soft start, 160 ms. */
+        unsigned output_gain=cut<ramp_q8?cut:ramp_q8;
         for(unsigned i=0;i<BLOCK;i++){
             int32_t in=pcm[i];
             hp=in-prev+hp*248/256;prev=in;
@@ -236,7 +246,8 @@ static void stream_task(void *arg)
             if(target<agc)agc-=(agc-target+15)/16;else agc+=(target-agc+1023)/1024;
             int32_t drive=hp*(int32_t)agc/256*6;
             /* Ring competes neither with UI nor the capture task. */
-            if(mode==2 && phase%150<50){
+            bool ringing=mode==2 && phase%150<50;
+            if(ringing){
                 unsigned step=(phase*BLOCK+i)%32;
                 drive=(step<16?(int32_t)step*1024-8192:24576-(int32_t)step*1024)*3;
             }
@@ -244,6 +255,9 @@ static void stream_task(void *arg)
             if(mag>16384)mag=16384+(mag-16384)/4;
             if(mag>30000)mag=30000;
             int32_t v=(drive<0?-mag:mag)*(int32_t)vol/100;
+            /* Apply the guard after compression: AGC must not cancel its cut.
+             * The locally generated ringing signal is not a feedback sample. */
+            v=v*(int32_t)(ringing?ramp_q8:output_gain)/256;
             block[2*i]=block[2*i+1]=v*65536;
         }
         phase++;
@@ -278,8 +292,8 @@ done:
         atomic_store(&stream_state,-1);
         audio_heap("stream failed");
     }else atomic_store(&stream_state,0);
-    ESP_LOGI("DASH_AUDIO","USB speech stopped result=%s played=%u sent=%u underruns=%u gain_limited=%u",
-        esp_err_to_name(err),played,sent,underruns,capture_clips);
+    ESP_LOGI("DASH_AUDIO","USB speech stopped result=%s played=%u sent=%u underruns=%u gain_limited=%u feedback_cuts=%u feedback_min_pct=%u",
+        esp_err_to_name(err),played,sent,underruns,capture_clips,feedback.events,feedback.min_gain_q8*100/DC_FB_FULL);
     atomic_store(&stream_running,false);
     vTaskDelete(NULL);
 }
