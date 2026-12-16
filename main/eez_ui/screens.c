@@ -175,6 +175,7 @@ static lv_obj_t *sound_volume_label;
 static lv_obj_t *sound_mic_label;
 static uint8_t sound_volume = 60;
 static uint8_t sound_mic = 60;
+void dashboard_sound_get(unsigned *vol,unsigned *mic) { *vol=sound_volume;*mic=sound_mic; }
 
 static void sound_settings_save(void)
 {

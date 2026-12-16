@@ -208,6 +208,7 @@ static void dashboard_lvgl_task(void *arg)
         uint32_t now_ms = lv_tick_get();
         if (lv_tick_elaps(last_ui_poll) >= 100) {
             last_ui_poll = now_ms;
+            dashboard_video_call_poll();
             ui_tick();
         }
         int64_t handler_start = esp_timer_get_time();
@@ -290,3 +291,4 @@ void app_main(void)
                                             16384, NULL, 7, NULL, 1);
     if (ok != pdPASS) ESP_LOGE(TAG, "Failed to create LVGL task");
 }
+

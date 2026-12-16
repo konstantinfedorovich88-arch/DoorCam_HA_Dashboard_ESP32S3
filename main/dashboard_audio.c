@@ -7,9 +7,16 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <stdlib.h>
+#include <string.h>
+#include "dashboard_usb.h"
 
 static atomic_int status; /* 0 idle, 1 tone, 2 record, 3 playback, 4 done, 5 error */
 static atomic_int peak;
+static atomic_int stream_mode; /* 0 stop, 1 listen, 2 ring, 3 duplex */
+static atomic_bool stream_running;
+static atomic_uint stream_volume=80, stream_gain=50;
+void dashboard_audio_stream_set(unsigned mode,unsigned vol,unsigned mic_gain);
+
 static unsigned volume, gain;
 static bool record_test;
 #define RATE 16000
@@ -49,6 +56,7 @@ static void audio_task(void *arg)
         if ((err = i2s_channel_enable(tx)) != ESP_OK) goto done;
         tx_on = true;
         for (unsigned pos = 0; pos < SAMPLES; pos += BLOCK) {
+            if(atomic_load(&stream_mode)) goto done;
             size_t n = 0;
             err = i2s_channel_write(tx, silence, sizeof(silence), &n, 500);
             if (err != ESP_OK || n != sizeof(silence)) { if (err == ESP_OK) err = ESP_FAIL; goto done; }
@@ -76,6 +84,7 @@ static void audio_task(void *arg)
     int32_t envelope = 0;
     unsigned agc_q8 = 256;
     for (unsigned pos = 0; pos < (record_test ? SAMPLES : RATE); pos += BLOCK) {
+        if(atomic_load(&stream_mode)) goto done;
         for (unsigned i = 0; i < BLOCK; ++i) {
             unsigned phase = (pos+i) % 32;
             int32_t tone = phase < 16 ? (int32_t)phase*1024-8192 : 24576-(int32_t)phase*1024;
@@ -122,7 +131,7 @@ done:
 bool dashboard_audio_start(bool mic, unsigned vol, unsigned mic_gain)
 {
     int old = atomic_load(&status);
-    if (old >= 1 && old <= 3) return false;
+    if ((old >= 1 && old <= 3) || atomic_load(&stream_mode) || atomic_load(&stream_running)) return false;
     atomic_store(&status, mic ? 2 : 1);
     atomic_store(&peak, 0);
     volume = vol > 100 ? 100 : vol;
@@ -132,4 +141,115 @@ bool dashboard_audio_start(bool mic, unsigned vol, unsigned mic_gain)
         atomic_store(&status, 5); return false;
     }
     return true;
+}
+
+
+
+static void stream_task(void *arg)
+{
+    (void)arg;
+    i2s_chan_handle_t tx=NULL,rx=NULL;
+    bool tx_on=false,rx_on=false,buffered=false;
+    int32_t block[BLOCK*2];
+    int16_t pcm[BLOCK];
+    unsigned previous=0, phase=0, underruns=0, capture_clips=0, played=0, sent=0;
+    int32_t prev=0,hp=0,env=0;
+    unsigned agc=256;
+    esp_err_t err=ESP_OK;
+    if(!atomic_load(&stream_mode))goto done;
+    i2s_chan_config_t ch=I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0,I2S_ROLE_MASTER);
+    ch.dma_desc_num=3;ch.dma_frame_num=BLOCK;
+    if((err=i2s_new_channel(&ch,&tx,&rx))!=ESP_OK)goto done;
+    i2s_std_config_t cfg={
+        .clk_cfg=I2S_STD_CLK_DEFAULT_CONFIG(RATE),
+        .slot_cfg=I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT,I2S_SLOT_MODE_STEREO),
+        .gpio_cfg={.mclk=I2S_GPIO_UNUSED,.bclk=12,.ws=11,.dout=6,.din=13},
+    };
+    if((err=i2s_channel_init_std_mode(tx,&cfg))!=ESP_OK)goto done;
+    if((err=i2s_channel_init_std_mode(rx,&cfg))!=ESP_OK)goto done;
+    if((err=i2s_channel_enable(tx))!=ESP_OK)goto done;
+    tx_on=true;
+    ESP_LOGI("DASH_AUDIO","USB speech started");
+    while(atomic_load(&stream_mode)) {
+        unsigned mode=atomic_load(&stream_mode);
+        if(mode!=previous) {
+            if(rx_on){i2s_channel_disable(rx);rx_on=false;}
+            if(mode==3) {
+                if((err=i2s_channel_enable(rx))!=ESP_OK)goto done;
+                rx_on=true;
+            }
+            previous=mode;phase=0;
+        }
+        if(!buffered && dashboard_usb_audio_buffered()>=4)buffered=true;
+        bool got=buffered && dashboard_usb_audio_read(pcm);
+        if(!got){memset(pcm,0,sizeof(pcm));if(buffered){underruns++;buffered=false;}}
+        else played++;
+        unsigned vol=atomic_load(&stream_volume);
+        for(unsigned i=0;i<BLOCK;i++){
+            int32_t in=pcm[i];
+            hp=in-prev+hp*248/256;prev=in;
+            int32_t mag=abs(hp);
+            if(mag>env)env=mag;else env-=(env+1023)/1024;
+            unsigned target=env>256?(unsigned)(4096*256/env):256;
+            if(target<256)target=256;
+            if(target>1024)target=1024;
+            if(target<agc)agc-=(agc-target+15)/16;else agc+=(target-agc+1023)/1024;
+            int32_t drive=hp*(int32_t)agc/256*6;
+            /* Ring competes neither with UI nor the capture task. */
+            if(mode==2 && phase%150<50){
+                unsigned step=(phase*BLOCK+i)%32;
+                drive=(step<16?(int32_t)step*1024-8192:24576-(int32_t)step*1024)*3;
+            }
+            mag=abs(drive);
+            if(mag>16384)mag=16384+(mag-16384)/4;
+            if(mag>30000)mag=30000;
+            int32_t v=(drive<0?-mag:mag)*(int32_t)vol/100;
+            block[2*i]=block[2*i+1]=v*65536;
+        }
+        phase++;
+        size_t n=0;
+        if((err=i2s_channel_write(tx,block,sizeof(block),&n,100))!=ESP_OK || n!=sizeof(block)){if(err==ESP_OK)err=ESP_FAIL;goto done;}
+        if(rx_on && atomic_load(&stream_mode)==3) {
+            n=0;
+            if((err=i2s_channel_read(rx,block,sizeof(block),&n,100))!=ESP_OK || n!=sizeof(block)){if(err==ESP_OK)err=ESP_FAIL;goto done;}
+            unsigned g=atomic_load(&stream_gain);
+            int32_t highest=1;
+            for(unsigned i=0;i<BLOCK;i++){int32_t a=abs(block[i*2]/65536);if(a>highest)highest=a;}
+            /* Limit gain before quantizing: the local mic test hit PCM16 full scale. */
+            unsigned requested=g*256/50;
+            unsigned max_gain=28000U*256/(unsigned)highest;
+            if(requested>max_gain){requested=max_gain;capture_clips++;}
+            for(unsigned i=0;i<BLOCK;i++)pcm[i]=clip((block[i*2]/65536)*(int32_t)requested/256);
+            dashboard_usb_audio_send(pcm);sent++;
+        }
+    }
+done:
+    if(rx_on)i2s_channel_disable(rx);
+    if(tx_on)i2s_channel_disable(tx);
+    if(rx)i2s_del_channel(rx);
+    if(tx)i2s_del_channel(tx);
+    dashboard_usb_audio_clear();
+    ESP_LOGI("DASH_AUDIO","USB speech stopped result=%s played=%u sent=%u underruns=%u gain_limited=%u",
+        esp_err_to_name(err),played,sent,underruns,capture_clips);
+    atomic_store(&stream_running,false);
+    vTaskDelete(NULL);
+}
+void dashboard_audio_stream_set(unsigned mode,unsigned vol,unsigned mic_gain)
+{
+    atomic_store(&stream_volume,vol>100?100:vol);
+    atomic_store(&stream_gain,mic_gain>100?100:mic_gain);
+    atomic_store(&stream_mode,mode);
+    if(!mode || atomic_load(&stream_running))return;
+    int st=atomic_load(&status);
+    if(st>=1&&st<=3)return;
+    /* Do not retry allocation every UI tick after an I2S/heap error. */
+    static TickType_t retry;
+    TickType_t now=xTaskGetTickCount();
+    if(retry && (int32_t)(now-retry)<0)return;
+    retry=now+pdMS_TO_TICKS(2000);
+    if(atomic_exchange(&stream_running,true))return;
+    if(xTaskCreatePinnedToCore(stream_task,"dash_speech",4096,NULL,6,NULL,0)!=pdPASS){
+        atomic_store(&stream_running,false);
+        ESP_LOGE("DASH_AUDIO","USB speech worker allocation failed");
+    }
 }

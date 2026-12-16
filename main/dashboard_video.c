@@ -1,4 +1,6 @@
 #include "dashboard_video.h"
+#include "dashboard_usb.h"
+#include "eez_ui/fonts.h"
 #include "dashboard_wifi.h"
 #include "dashboard_board.h"
 #include "sdkconfig.h"
@@ -28,7 +30,14 @@
 #define JPEG_CAP (128 * 1024)
 #define PIXEL_CAP (640 * 480 * 2)
 static const char *TAG = "DASH_VIDEO";
-static lv_obj_t *panel, *image, *status;
+static lv_obj_t *panel, *image, *status, *back_button;
+static lv_obj_t *call_title, *answer_button, *reject_button, *reject_text;
+static unsigned call_id, ignored_id;
+static bool answered, active_call;
+extern void dashboard_screen_touch_activity(void);
+extern void dashboard_sound_get(unsigned *vol,unsigned *mic);
+extern void dashboard_audio_stream_set(unsigned mode,unsigned vol,unsigned mic_gain);
+
 static lv_timer_t *timer;
 static SemaphoreHandle_t lock;
 static atomic_bool wanted, running;
@@ -448,10 +457,20 @@ bool dashboard_video_active(void) { return panel != NULL; }
 static void close_player(lv_event_t *event)
 {
     (void)event;
+    if(!panel)return;
+    if(call_id){
+        dashboard_usb_call_reply(call_id,false);
+        ignored_id=call_id;
+        ESP_LOGI(TAG,"Call ended id=%u",call_id);
+    }
+    call_id=0;answered=active_call=false;
+    dashboard_audio_stream_set(0,0,0);
+    dashboard_usb_video_request(false);
     atomic_store(&wanted, false);
     /* Keep the timer alive until the RX worker has been reaped. */
     lv_obj_delete(panel);
-    panel = image = status = NULL;
+    panel = image = status = back_button = NULL;
+    call_title=answer_button=reject_button=reject_text=NULL;
     direct_valid = direct_dirty = false;
     /* Replace the video rectangle in both physical buffers on return. */
     lv_obj_invalidate(lv_screen_active());
@@ -476,7 +495,7 @@ void dashboard_video_open(lv_event_t *event)
     lv_obj_set_style_pad_all(panel, 0, 0);
     lv_obj_set_style_border_width(panel, 0, 0);
     lv_obj_set_style_radius(panel, 0, 0);
-    lv_obj_t *back = lv_button_create(panel);
+    lv_obj_t *back = back_button = lv_button_create(panel);
     lv_obj_set_size(back, 100, 44);
     lv_obj_align(back, LV_ALIGN_TOP_LEFT, 8, 8);
     lv_obj_add_event_cb(back, close_player, LV_EVENT_CLICKED, NULL);
@@ -534,4 +553,66 @@ void dashboard_video_open(lv_event_t *event)
         ESP_LOGI(TAG, "RX stack: %s", rx_caps ? "PSRAM" : "internal RAM");
     }
     ESP_LOGI(TAG, "Player opened");
+}
+
+
+
+static void call_answer(lv_event_t *event)
+{
+    (void)event;
+    if(!call_id || answered)return;
+    answered=true;
+    dashboard_usb_call_reply(call_id,true);
+    lv_obj_set_hidden(answer_button,true);
+    lv_label_set_text(call_title,"Соединение...");
+    lv_label_set_text(reject_text,"Завершить");
+    ESP_LOGI(TAG,"Call answer id=%u",call_id);
+}
+static lv_obj_t *call_button(const char *txt,int x,uint32_t color,lv_event_cb_t cb,lv_obj_t **label_out)
+{
+    lv_obj_t *b=lv_button_create(panel);
+    lv_obj_set_size(b,170,48);
+    lv_obj_set_pos(b,x,10);
+    lv_obj_set_style_bg_color(b,lv_color_hex(color),0);
+    lv_obj_add_event_cb(b,cb,LV_EVENT_CLICKED,NULL);
+    lv_obj_t *l=lv_label_create(b);
+    lv_obj_set_style_text_font(l,&ui_font_roboto,0);
+    lv_label_set_text(l,txt);lv_obj_center(l);
+    if(label_out)*label_out=l;
+    return b;
+}
+/* UI task only. Reuse the existing video surface so direct RGB565 writes never
+ * cover the controls: all call widgets are above y=78. */
+void dashboard_video_call_poll(void)
+{
+    unsigned wire=dashboard_usb_call_state(),id=wire>>2,st=wire&3;
+    if(!dashboard_usb_call_connected())ignored_id=0;
+    if(call_id && (id!=call_id || st==0 || (active_call && st!=2))){
+        close_player(NULL);
+    }
+    if(st==1 && id && id!=ignored_id && !call_id) {
+        dashboard_screen_touch_activity();
+        if(!panel)dashboard_video_open(NULL);
+        if(panel) {
+            call_id=id;answered=active_call=false;
+            lv_obj_set_hidden(back_button,true);
+            lv_obj_set_hidden(status,true);
+            call_title=lv_label_create(panel);
+            lv_obj_set_style_text_font(call_title,&ui_font_roboto,0);
+            lv_obj_set_style_text_color(call_title,lv_color_white(),0);
+            lv_obj_set_pos(call_title,16,23);
+            lv_label_set_text(call_title,"Входящий вызов");
+            answer_button=call_button("Ответить",435,0x16803f,call_answer,NULL);
+            reject_button=call_button("Отклонить",615,0xb83232,close_player,&reject_text);
+            ESP_LOGI(TAG,"Incoming call id=%u",id);
+        }
+    }
+    if(call_id && answered && st==2 && id==call_id && !active_call){
+        active_call=true;
+        lv_label_set_text(call_title,"Разговор");
+        ESP_LOGI(TAG,"Call connected id=%u",id);
+    }
+    unsigned vol,mic;dashboard_sound_get(&vol,&mic);
+    unsigned mode=panel?(call_id?(active_call?3:answered?1:2):1):0;
+    dashboard_audio_stream_set(mode,vol,mic);
 }

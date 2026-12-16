@@ -6,3 +6,6 @@ bool dashboard_video_active(void);
 
 void dashboard_video_after_ui(void);
 void dashboard_video_ui_flushed(const lv_area_t *area);
+
+
+void dashboard_video_call_poll(void);
