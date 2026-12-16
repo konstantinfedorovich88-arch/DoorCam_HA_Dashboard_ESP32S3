@@ -6,19 +6,28 @@
 /* Simple anti-howling guard for live 16 kHz mono playback, 160 samples/block.
  * No new DMA buffers, dynamic allocations, FFT, or additional worker task.
  * Detect sustained narrow-band audio (400 Hz..7.2 kHz), attenuate the speaker
- * after its AGC/compressor, hold, then slowly return to the selected volume.
- * This is not acoustic echo cancellation. It intentionally leaves speech and
- * the saved volume alone unless a stable tone is detected. */
+ * after its AGC/compressor and add narrow stop bands at detected frequencies.
+ * Keep the learned maximum gain until the viewer closes: repeated feedback
+ * must not produce periodic whistles as gain recovers.
+ * This is not acoustic echo cancellation. Saved volume is not changed. */
 #define DC_FB_BLOCK 160
 #define DC_FB_FULL 256U
 #define DC_FB_MIN 4U
-#define DC_FB_HOLD 200U /* 2 seconds at 10 ms/block */
+#define DC_FB_HOLD 300U /* 3 seconds at 10 ms/block */
+#define DC_FB_NOTCHES 2U
 typedef struct {
-    unsigned gain_q8,hold,streak,last_bin,scan_phase,events,min_gain_q8;
+    unsigned bin;
+    float c,z1,z2;
+} dc_feedback_notch_t;
+typedef struct {
+    unsigned gain_q8,ceiling_q8,hold,streak,last_bin,scan_phase,events,min_gain_q8;
+    unsigned recurrences,notch_count;
+    bool recovered;
+    dc_feedback_notch_t notch[DC_FB_NOTCHES];
 } dc_feedback_t;
 static inline void dc_feedback_init(dc_feedback_t *s)
 {
-    *s=(dc_feedback_t){.gain_q8=DC_FB_FULL,.min_gain_q8=DC_FB_FULL};
+    *s=(dc_feedback_t){.gain_q8=DC_FB_FULL,.ceiling_q8=DC_FB_FULL,.min_gain_q8=DC_FB_FULL};
 }
 static const float dc_fb_coeff[]={
     1.97537668f, 1.96157056f, 1.94473984f, 1.92491047f, 1.90211303f, 1.87638267f, 1.84775907f, 1.81628635f,
@@ -60,11 +69,16 @@ static inline unsigned dc_feedback_bin(const int16_t *pcm)
         if(power<0)power=0;
         if(k>=1){
             float cluster=left+center+power;
-            if(cluster>best){best=cluster;bin=k+3;}
+            if(cluster>best){
+                best=cluster;
+                /* Tune the notch to the strongest bin rather than the
+                 * middle of the three-bin cluster. */
+                bin=power>center && power>left?k+4:left>center?k+2:k+3;
+            }
         }
         left=center;center=power;
     }
-    if(left+center>best){best=left+center;bin=72;}
+    if(left+center>best){best=left+center;bin=left>center?71:72;}
     /* Parseval: a real signal's one-sided spectral power is N*energy/2. */
     /* Saturated feedback has strong harmonics, so allow a lower ratio
      * only for low-crest-factor signals (near a clipped/square waveform). */
@@ -72,14 +86,50 @@ static inline unsigned dc_feedback_bin(const int16_t *pcm)
     return best>=ratio*(0.5f*DC_FB_BLOCK*energy)?bin:0;
 }
 
-/* Called once per audio block, whether received or silent. Search every
- * second block (50 scans/sec) so cost is bounded. First cut by 12 dB, then
- * another 6 dB per persistent detection, down to -36 dB if needed.
- * Recover by one Q8 unit per block, after the hold period. */
+/* Place at most two fixed notches for the current viewing session.
+ * A nearby bin belongs to the same resonance: don't repeatedly retune.
+ * The second notch handles an independent resonance without more memory
+ * allocation. The broadband gain ceiling remains effective if both are used. */
+static inline void dc_feedback_tune(dc_feedback_t *s,unsigned bin)
+{
+    if(bin<4||bin>72)return;
+    for(unsigned i=0;i<s->notch_count;i++){
+        unsigned old=s->notch[i].bin;
+        if(bin+1>=old && old+1>=bin)return;
+    }
+    if(s->notch_count>=DC_FB_NOTCHES)return;
+    s->notch[s->notch_count++]=(dc_feedback_notch_t){.bin=bin,.c=dc_fb_coeff[bin-4]};
+}
+
+/* Two-pole notch, pole radius 0.90. Attenuates the detected 100 Hz bin
+ * and its neighbors without muting the broad speech spectrum.
+ * Transposed direct form II, unity-ish passband, bounded stable states.
+ * Run after the speech compressor and before the broadband gain guard. */
+static inline int32_t dc_feedback_filter(dc_feedback_t *s,int32_t sample)
+{
+    if(!s->notch_count)return sample;
+    float x=(float)sample;
+    for(unsigned i=0;i<s->notch_count;i++){
+        dc_feedback_notch_t *n=&s->notch[i];
+        float y=0.95f*x+n->z1;
+        n->z1=-0.95f*n->c*x+0.90f*n->c*y+n->z2;
+        n->z2=0.95f*x-0.81f*y;
+        x=y;
+    }
+    if(x>30000.0f)x=30000.0f;
+    if(x<-30000.0f)x=-30000.0f;
+    return (int32_t)x;
+}
+
+/* Search every second 10 ms block. Cut immediately after three detections;
+ * subsequent continuous tones reduce gain further. The first detection also
+ * sets a 75% ceiling. If the tone returns after gain recovery, lock the
+ * ceiling at the successful lower gain for the rest of the session.
+ * Closing/reopening the viewer starts a new acoustic calibration. */
 static inline unsigned dc_feedback_update(dc_feedback_t *s,const int16_t *pcm,bool received)
 {
     if(s->hold)s->hold--;
-    else if(s->gain_q8<DC_FB_FULL)s->gain_q8++;
+    else if(s->gain_q8<s->ceiling_q8){s->gain_q8++;s->recovered=true;}
     if(!received){s->streak=0;s->last_bin=0;return s->gain_q8;}
     if(++s->scan_phase&1U)return s->gain_q8;
     unsigned bin=dc_feedback_bin(pcm);
@@ -89,9 +139,21 @@ static inline unsigned dc_feedback_update(dc_feedback_t *s,const int16_t *pcm,bo
     s->last_bin=bin;
     if(s->streak>=3){
         s->hold=DC_FB_HOLD;s->streak=0;
+        dc_feedback_tune(s,bin);
         unsigned next=s->gain_q8>64?64:s->gain_q8/2;
         if(next<DC_FB_MIN)next=DC_FB_MIN;
         if(next<s->gain_q8){
+            if(!s->events){
+                unsigned cap=s->gain_q8*3/4;
+                if(cap<next)cap=next;
+                if(cap<s->ceiling_q8)s->ceiling_q8=cap;
+            }else if(s->recovered){
+                /* The previous gain recovery caused another whistle.
+                 * Keep the newly reduced level as a ceiling; no sawtooth. */
+                if(next<s->ceiling_q8)s->ceiling_q8=next;
+                s->recurrences++;
+            }
+            s->recovered=false;
             s->gain_q8=next;s->events++;
             if(next<s->min_gain_q8)s->min_gain_q8=next;
         }

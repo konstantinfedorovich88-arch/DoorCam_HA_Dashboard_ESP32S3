@@ -228,11 +228,12 @@ static void stream_task(void *arg)
         if(!got){memset(pcm,0,sizeof(pcm));if(buffered){underruns++;buffered=false;}}
         else played++;
         unsigned vol=atomic_load(&stream_volume);
-        unsigned old_cut=feedback.gain_q8;
+        unsigned old_notches=feedback.notch_count,old_ceiling=feedback.ceiling_q8;
         unsigned cut=dc_feedback_update(&feedback,pcm,got&&vol>0);
-        if(cut<old_cut && old_cut>64)
-            ESP_LOGW("DASH_AUDIO","Acoustic feedback suppressed: bin=%u gain_pct=%u",
-                feedback.last_bin,cut*100/DC_FB_FULL);
+        if(feedback.notch_count!=old_notches || feedback.ceiling_q8!=old_ceiling)
+            ESP_LOGW("DASH_AUDIO","Acoustic feedback: hz=%u gain_pct=%u ceiling_pct=%u notches=%u recurrences=%u",
+                feedback.last_bin*100,cut*100/DC_FB_FULL,feedback.ceiling_q8*100/DC_FB_FULL,
+                feedback.notch_count,feedback.recurrences);
         if(ramp_q8<256)ramp_q8+=16; /* Soft start, 160 ms. */
         unsigned output_gain=cut<ramp_q8?cut:ramp_q8;
         for(unsigned i=0;i<BLOCK;i++){
@@ -257,6 +258,8 @@ static void stream_task(void *arg)
             int32_t v=(drive<0?-mag:mag)*(int32_t)vol/100;
             /* Apply the guard after compression: AGC must not cancel its cut.
              * The locally generated ringing signal is not a feedback sample. */
+            if(ringing)(void)dc_feedback_filter(&feedback,0);
+            else v=dc_feedback_filter(&feedback,v);
             v=v*(int32_t)(ringing?ramp_q8:output_gain)/256;
             block[2*i]=block[2*i+1]=v*65536;
         }
@@ -292,8 +295,9 @@ done:
         atomic_store(&stream_state,-1);
         audio_heap("stream failed");
     }else atomic_store(&stream_state,0);
-    ESP_LOGI("DASH_AUDIO","USB speech stopped result=%s played=%u sent=%u underruns=%u gain_limited=%u feedback_cuts=%u feedback_min_pct=%u",
-        esp_err_to_name(err),played,sent,underruns,capture_clips,feedback.events,feedback.min_gain_q8*100/DC_FB_FULL);
+    ESP_LOGI("DASH_AUDIO","USB speech stopped result=%s played=%u sent=%u underruns=%u gain_limited=%u feedback_cuts=%u feedback_min_pct=%u feedback_ceiling_pct=%u notches=%u recurrences=%u",
+        esp_err_to_name(err),played,sent,underruns,capture_clips,feedback.events,feedback.min_gain_q8*100/DC_FB_FULL,
+        feedback.ceiling_q8*100/DC_FB_FULL,feedback.notch_count,feedback.recurrences);
     atomic_store(&stream_running,false);
     vTaskDelete(NULL);
 }
