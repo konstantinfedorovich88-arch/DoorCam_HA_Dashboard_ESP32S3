@@ -1,3 +1,7 @@
+#include "doorcam_ota.h"
+#include "doorcam_service_password.h"
+#include "doorcam_ringtone.h"
+#include "dashboard_video.h"
 #include "esp_app_format.h"
 #include "esp_ota_ops.h"
 #include "esp_app_desc.h"
@@ -36,7 +40,7 @@ static const char PAGE[] =
 "<style>body{font:16px system-ui;background:#142033;color:#fff;max-width:520px;margin:5vh auto;padding:20px}"
 "input,button{box-sizing:border-box;width:100%;padding:13px;margin:8px 0 18px;border-radius:8px;border:1px solid #778}"
 "button{background:#2585d0;color:white;border:0}small{color:#ccc}</style>"
-"<h2>DoorCam - Home Assistant</h2><p><a style='color:#7fc8f8' href='/dashboard'>Редактор карточек</a></p>"
+"<h2>DoorCam - Home Assistant</h2><p><a style='color:#7fc8f8' href='/dashboard'>Редактор карточек</a> · <a href='/firmware'>Прошивка</a> · <a href='/ringtone'>Мелодия</a></p>"
 "<p>Server: http://192.168.0.215:8123</p>"
 "<form action='/ha/save' method='POST'>"
 "<label>Setup code (shown on dashboard display)</label>"
@@ -342,36 +346,57 @@ static esp_err_t firmware_get(httpd_req_t *req)
     const esp_app_desc_t *app=esp_app_get_description();
     char info[256];
     snprintf(info,sizeof(info),"<p>Version: %.32s | Build: %.16s %.16s</p>",app->version,app->date,app->time);
-    httpd_resp_sendstr_chunk(req,"<!doctype html><meta charset='utf-8'><meta name='viewport' content='width=device-width'><title>DoorCam OTA</title><style>body{background:#101827;color:white;font:18px system-ui;max-width:650px;margin:30px auto;padding:20px}input,button{padding:12px;margin:10px 0}progress{width:100%}a{color:#7fc8f8}</style><a href='/dashboard'>Карточки</a><h2>Обновление прошивки</h2>");
+    httpd_resp_sendstr_chunk(req,"<!doctype html><meta charset='utf-8'><meta name='viewport' content='width=device-width'><title>DoorCam OTA</title><style>body{background:#101827;color:white;font:18px system-ui;max-width:650px;margin:30px auto;padding:20px}input,button{padding:12px;margin:10px 0}progress{width:100%}a{color:#7fc8f8}</style><a href='/dashboard'>Карточки</a> · <a href='/ringtone'>Мелодия и пароль</a><h2>Обновление прошивки</h2>");
     httpd_resp_sendstr_chunk(req,info);
-    httpd_resp_sendstr_chunk(req,"<p>Только BIN приложения ESP32-S3 DoorCam. Не отключайте питание.</p><input id='code' type='password' maxlength='12' placeholder='Код настройки'><br><input id='file' type='file' accept='.bin'><br><button id='go' onclick='upload()'>Обновить</button><progress id='progress' max='100' value='0'></progress><p id='status'></p><script>function upload(){const f=document.getElementById('file').files[0],c=document.getElementById('code').value.trim(),b=document.getElementById('go'),s=document.getElementById('status');if(!f||!c)return;if(!confirm('Установить прошивку и перезагрузить панель?'))return;b.disabled=true;let x=new XMLHttpRequest();x.open('POST','/firmware/upload');x.setRequestHeader('X-DoorCam-Code',c);x.setRequestHeader('Content-Type','application/octet-stream');x.upload.onprogress=e=>{if(e.lengthComputable)document.getElementById('progress').value=e.loaded/e.total*100};x.onload=()=>{s.textContent=x.responseText;b.disabled=x.status===200};x.onerror=()=>{s.textContent='Ошибка связи. Проверьте панель перед повтором';b.disabled=false};x.send(f)}</script>");
+    httpd_resp_sendstr_chunk(req,"<p>Только BIN приложения ESP32-S3 DoorCam. Не отключайте питание.</p><input id='code' type='password' maxlength='63' placeholder='Сервисный пароль или код'><br><input id='file' type='file' accept='.bin'><br><button id='go' onclick='upload()'>Обновить</button><progress id='progress' max='100' value='0'></progress><p id='status'></p><script>function upload(){const f=document.getElementById('file').files[0],c=document.getElementById('code').value.trim(),b=document.getElementById('go'),s=document.getElementById('status');if(!f||!c)return;if(!confirm('Установить прошивку и перезагрузить панель?'))return;b.disabled=true;let x=new XMLHttpRequest();x.open('POST','/firmware/upload');x.setRequestHeader('X-DoorCam-Code',c);x.setRequestHeader('Content-Type','application/octet-stream');x.upload.onprogress=e=>{if(e.lengthComputable)document.getElementById('progress').value=e.loaded/e.total*100};x.onload=()=>{s.textContent=x.responseText;b.disabled=x.status===200};x.onerror=()=>{s.textContent='Ошибка связи. Проверьте панель перед повтором';b.disabled=false};x.send(f)}</script>");
     return httpd_resp_sendstr_chunk(req,NULL);
 }
-static void ota_restart(void *arg){(void)arg;vTaskDelay(pdMS_TO_TICKS(1500));esp_restart();}
+static bool service_authorized(httpd_req_t *req)
+{
+    return dc_password_match(req,"X-DoorCam-Code",s_code);
+}
 static esp_err_t firmware_upload(httpd_req_t *req)
 {
-    if(!config_authorized(req)){httpd_resp_set_status(req,"403 Forbidden");return httpd_resp_sendstr(req,"Incorrect setup code");}
-    const esp_partition_t *part=esp_ota_get_next_update_partition(NULL);
-    if(!part||req->content_len<sizeof(esp_image_header_t)+sizeof(esp_image_segment_header_t)+sizeof(esp_app_desc_t)||req->content_len>part->size){httpd_resp_set_status(req,"400 Bad Request");return httpd_resp_sendstr(req,"Invalid image size or missing OTA partition");}
-    uint8_t *buf=malloc(4096);
-    if(!buf)return httpd_resp_send_500(req);
+    if(!service_authorized(req))return httpd_resp_send_err(req,HTTPD_403_FORBIDDEN,"Invalid service password");
+    if(dashboard_audio_busy()||dashboard_video_active())return httpd_resp_send_err(req,HTTPD_400_BAD_REQUEST,"Close camera and end call first");
+    return dc_ota_upload(req);
+}
+static esp_err_t password_post(httpd_req_t *req)
+{
+    /* Physical access to the displayed random code also permits recovery. */
+    if(!service_authorized(req)&&!config_authorized(req))return httpd_resp_send_err(req,HTTPD_403_FORBIDDEN,"Invalid current password or display code");
+    return dc_password_change(req);
+}
+static esp_err_t ringtone_get(httpd_req_t *req)
+{
+    httpd_resp_set_type(req,"text/html; charset=utf-8");
+    httpd_resp_set_hdr(req,"Cache-Control","no-store");
+    return httpd_resp_sendstr(req,
+        "<!doctype html><meta charset='utf-8'><meta name='viewport' content='width=device-width'><title>DoorCam S3</title>"
+        "<style>body{font:17px system-ui;max-width:540px;margin:30px auto;padding:16px;background:#142033;color:white}input,button{display:block;padding:12px;margin:8px 0;max-width:100%}a{color:#7fc8f8}</style>"
+        "<a href='/firmware'>Прошивка</a> · <a href='/dashboard'>Карточки</a><h2>Мелодия звонка</h2>"
+        "<label>Сервисный пароль (изначально код с дисплея)<input id='key' type='password' maxlength='63'></label>"
+        "<p>WAV PCM 16 бит, моно, 16000 Гц, до 10 секунд. После загрузки выберите свою мелодию в настройках звука на панели.</p>"
+        "<input id='wav' type='file' accept='.wav'><button id='upload'>Загрузить WAV</button>"
+        "<h2>Смена сервисного пароля</h2><p>8–63 символа ASCII без пробелов. Код с дисплея позволяет восстановить пароль.</p>"
+        "<input id='newkey' type='password' autocomplete='new-password' maxlength='63'><button id='save'>Сохранить пароль</button><p id='msg'></p>"
+        "<script>const $=id=>document.getElementById(id);async function post(path,body){try{let r=await fetch(path,{method:'POST',headers:{'X-DoorCam-Code':$('key').value,'Content-Type':'application/octet-stream'},body});$('msg').textContent=await r.text();return r.ok}catch(e){$('msg').textContent=e.message;return false}}"
+        "$('upload').onclick=async()=>{let f=$('wav').files[0];if(f){$('upload').disabled=true;await post('/ringtone/upload',f);$('upload').disabled=false}};"
+        "$('save').onclick=async()=>{if(await post('/password',$('newkey').value)){$('key').value=$('newkey').value;$('newkey').value=''}};</script>");
+}
+static esp_err_t ringtone_upload(httpd_req_t *req)
+{
+    if(!service_authorized(req))return httpd_resp_send_err(req,HTTPD_403_FORBIDDEN,"Invalid service password");
+    if(dashboard_audio_busy()||dashboard_video_active())return httpd_resp_send_err(req,HTTPD_400_BAD_REQUEST,"Close camera and end call first");
+    if(req->content_len<44||req->content_len>DC_RING_MAX_BYTES+8192)return httpd_resp_send_err(req,HTTPD_400_BAD_REQUEST,"WAV too large");
+    uint8_t *buf=heap_caps_malloc(req->content_len,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+    if(!buf)return httpd_resp_send_err(req,HTTPD_500_INTERNAL_SERVER_ERROR,"No PSRAM buffer");
     size_t got=0;
-    const size_t header=sizeof(esp_image_header_t)+sizeof(esp_image_segment_header_t)+sizeof(esp_app_desc_t);
-    while(got<header){int n=httpd_req_recv(req,(char *)buf+got,header-got);if(n<=0){free(buf);return ESP_FAIL;}got+=n;}
-    esp_app_desc_t desc;memcpy(&desc,buf+sizeof(esp_image_header_t)+sizeof(esp_image_segment_header_t),sizeof(desc));
-    if(buf[0]!=ESP_IMAGE_HEADER_MAGIC||desc.magic_word!=ESP_APP_DESC_MAGIC_WORD||strncmp(desc.project_name,esp_app_get_description()->project_name,sizeof(desc.project_name))){free(buf);httpd_resp_set_status(req,"400 Bad Request");return httpd_resp_sendstr(req,"Wrong application image");}
-    esp_ota_handle_t handle;
-    esp_err_t err=esp_ota_begin(part,req->content_len,&handle);
-    if(err!=ESP_OK){free(buf);return httpd_resp_send_500(req);}
-    err=esp_ota_write(handle,buf,got);
-    while(err==ESP_OK&&got<req->content_len){size_t left=req->content_len-got;int n=httpd_req_recv(req,(char *)buf,left>4096?4096:left);if(n<=0){err=ESP_FAIL;break;}err=esp_ota_write(handle,buf,n);got+=n;}
+    while(got<req->content_len){int n=httpd_req_recv(req,(char*)buf+got,req->content_len-got);if(n<=0){free(buf);return ESP_FAIL;}got+=n;}
+    esp_err_t e=dashboard_audio_busy()||dashboard_video_active()?ESP_ERR_INVALID_STATE:dc_ring_upload(buf,got);
     free(buf);
-    if(err!=ESP_OK){esp_ota_abort(handle);return httpd_resp_send_500(req);}
-    err=esp_ota_end(handle);
-    if(err==ESP_OK)err=esp_ota_set_boot_partition(part);
-    if(err!=ESP_OK)return httpd_resp_send_500(req);
-    if(xTaskCreate(ota_restart,"ota_restart",2048,NULL,5,NULL)!=pdPASS)return httpd_resp_sendstr(req,"Installed. Restart panel manually.");
-    return httpd_resp_sendstr(req,"Installed. Restarting panel.");
+    if(e!=ESP_OK)return httpd_resp_send_err(req,HTTPD_400_BAD_REQUEST,esp_err_to_name(e));
+    return httpd_resp_sendstr(req,"WAV saved. Select custom melody on the panel.");
 }
 
 void dashboard_ha_setup_code(char *out, unsigned capacity)
@@ -388,7 +413,7 @@ esp_err_t dashboard_ha_web_start(void)
     httpd_config_t cfg=HTTPD_DEFAULT_CONFIG();
     cfg.server_port=80;
     cfg.stack_size=6144;
-    cfg.max_uri_handlers=9;
+    cfg.max_uri_handlers=12;
     cfg.recv_wait_timeout=15;
     esp_err_t err=httpd_start(&s_server,&cfg);
     if (err != ESP_OK) return err;
@@ -407,6 +432,12 @@ esp_err_t dashboard_ha_web_start(void)
         if (err == ESP_OK) err=httpd_register_uri_handler(s_server,&write_config);
     }
     if(err==ESP_OK){httpd_uri_t fw={.uri="/firmware",.method=HTTP_GET,.handler=firmware_get};httpd_uri_t upload={.uri="/firmware/upload",.method=HTTP_POST,.handler=firmware_upload};err=httpd_register_uri_handler(s_server,&fw);if(err==ESP_OK)err=httpd_register_uri_handler(s_server,&upload);}
+    const httpd_uri_t extra[]={
+        {.uri="/ringtone",.method=HTTP_GET,.handler=ringtone_get},
+        {.uri="/ringtone/upload",.method=HTTP_POST,.handler=ringtone_upload},
+        {.uri="/password",.method=HTTP_POST,.handler=password_post},
+    };
+    for(size_t i=0;err==ESP_OK&&i<sizeof(extra)/sizeof(extra[0]);i++)err=httpd_register_uri_handler(s_server,&extra[i]);
     if (err != ESP_OK) { httpd_stop(s_server); s_server=NULL; return err; }
     ESP_LOGI(TAG,"Local HA setup page available on port 80");
     return ESP_OK;

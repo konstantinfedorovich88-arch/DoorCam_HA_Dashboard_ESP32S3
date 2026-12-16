@@ -7,6 +7,7 @@
 #include "../dashboard_wifi.h"
 #include "../dashboard_board.h"
 #include "../dashboard_video.h"
+#include "../doorcam_ringtone.h"
 #include "nvs.h"
 #include "cJSON.h"
 #include "esp_system.h"
@@ -173,6 +174,29 @@ static void ha_settings_refresh(void)
 static lv_obj_t *settings_sound_page;
 static lv_obj_t *sound_volume_label;
 static lv_obj_t *sound_mic_label;
+static lv_obj_t *ring_name_label,*ring_volume_label,*ring_slider;
+static const char *ring_names[]={"Классический","Электронный","Колокольчик","Мягкий","Свой WAV"};
+static void ring_refresh(void)
+{
+    if(ring_name_label)lv_label_set_text_fmt(ring_name_label,"Мелодия: %s",ring_names[dc_ring_choice()]);
+    if(ring_volume_label)lv_label_set_text_fmt(ring_volume_label,"Звонок: %u%%",dc_ring_volume());
+}
+static void ring_next(lv_event_t *e)
+{
+    (void)e;unsigned m=(dc_ring_choice()+1)%DC_RING_COUNT;
+    if(m==4&&!dc_ring_custom_available())m=0;
+    (void)dc_ring_settings(m,dc_ring_volume());ring_refresh();
+}
+static void ring_volume_change(lv_event_t *e)
+{
+    lv_label_set_text_fmt(ring_volume_label,"Звонок: %u%%",(unsigned)lv_slider_get_value(lv_event_get_target(e)));
+}
+static void ring_volume_save(lv_event_t *e)
+{
+    (void)dc_ring_settings(dc_ring_choice(),(unsigned)lv_slider_get_value(lv_event_get_target(e)));ring_refresh();
+}
+static void ring_preview(lv_event_t *e){(void)e;(void)dashboard_audio_preview();}
+
 static uint8_t sound_volume = 60;
 static uint8_t sound_mic = 60;
 void dashboard_sound_get(unsigned *vol,unsigned *mic) { *vol=sound_volume;*mic=sound_mic; }
@@ -237,6 +261,7 @@ static void sound_settings_open(lv_event_t *e)
     (void)e;
     lv_obj_set_hidden(settings_main, true);
     lv_obj_set_hidden(settings_sound_page, false);
+    ring_refresh();if(ring_slider)lv_slider_set_value(ring_slider,dc_ring_volume(),LV_ANIM_OFF);
 }
 
 static void sound_settings_back(lv_event_t *e)
@@ -1293,25 +1318,40 @@ void create_screen_door_cam() {
             lv_obj_center(sound_back_text);
             lv_obj_t *sound_title = home_label(settings_sound_page, "Звук", 0, 0, &ui_font_roboto, 0x3cffde);
             lv_obj_align(sound_title, LV_ALIGN_TOP_MID, 0, 12);
-            sound_volume_label = home_label(settings_sound_page, "", 12, 75, &ui_font_roboto, 0xffffff);
+            sound_volume_label = home_label(settings_sound_page, "", 12, 54, &ui_font_roboto, 0xffffff);
             lv_label_set_text_fmt(sound_volume_label, "Громкость: %u%%", sound_volume);
             lv_obj_t *vol_slider = lv_slider_create(settings_sound_page);
-            lv_obj_set_pos(vol_slider, 20, 122);
+            lv_obj_set_pos(vol_slider, 20, 89);
             lv_obj_set_width(vol_slider, 390);
             lv_slider_set_range(vol_slider, 0, 100);
             lv_slider_set_value(vol_slider, sound_volume, LV_ANIM_OFF);
             lv_obj_add_event_cb(vol_slider, sound_volume_changed, LV_EVENT_VALUE_CHANGED, NULL);
-            sound_mic_label = home_label(settings_sound_page, "", 12, 187, &ui_font_roboto, 0xffffff);
+            sound_mic_label = home_label(settings_sound_page, "", 12, 120, &ui_font_roboto, 0xffffff);
             lv_label_set_text_fmt(sound_mic_label, "Микрофон: %u%%", sound_mic);
             lv_obj_t *mic_slider = lv_slider_create(settings_sound_page);
-            lv_obj_set_pos(mic_slider, 20, 234);
+            lv_obj_set_pos(mic_slider, 20, 155);
             lv_obj_set_width(mic_slider, 390);
             lv_slider_set_range(mic_slider, 0, 100);
             lv_slider_set_value(mic_slider, sound_mic, LV_ANIM_OFF);
             lv_obj_add_event_cb(mic_slider, sound_mic_changed, LV_EVENT_VALUE_CHANGED, NULL);
+            ring_volume_label=home_label(settings_sound_page,"",12,184,&ui_font_roboto,0xffffff);
+            ring_slider=lv_slider_create(settings_sound_page);
+            lv_obj_set_pos(ring_slider,20,219);lv_obj_set_width(ring_slider,390);
+            lv_slider_set_range(ring_slider,0,100);lv_slider_set_value(ring_slider,dc_ring_volume(),LV_ANIM_OFF);
+            lv_obj_add_event_cb(ring_slider,ring_volume_change,LV_EVENT_VALUE_CHANGED,NULL);
+            lv_obj_add_event_cb(ring_slider,ring_volume_save,LV_EVENT_RELEASED,NULL);
+            lv_obj_t *ring_choice=lv_button_create(settings_sound_page);
+            lv_obj_set_pos(ring_choice,12,253);lv_obj_set_size(ring_choice,270,45);
+            lv_obj_add_event_cb(ring_choice,ring_next,LV_EVENT_CLICKED,NULL);
+            ring_name_label=lv_label_create(ring_choice);lv_obj_set_style_text_font(ring_name_label,&ui_font_roboto,0);lv_obj_center(ring_name_label);
+            lv_obj_t *ring_test=lv_button_create(settings_sound_page);
+            lv_obj_set_pos(ring_test,290,253);lv_obj_set_size(ring_test,132,45);
+            lv_obj_add_event_cb(ring_test,ring_preview,LV_EVENT_CLICKED,NULL);
+            lv_obj_t *ring_text=lv_label_create(ring_test);lv_obj_set_style_text_font(ring_text,&ui_font_roboto,0);lv_label_set_text(ring_text,"Слушать");lv_obj_center(ring_text);
+            ring_refresh();
             for (unsigned i=0;i<2;++i) {
                 lv_obj_t *b=lv_button_create(settings_sound_page);
-                lv_obj_set_pos(b, 12+i*210, 275);
+                lv_obj_set_pos(b, 12+i*210, 310);
                 lv_obj_set_size(b, 200, 45);
                 lv_obj_add_event_cb(b, sound_test_click, LV_EVENT_CLICKED, (void *)(uintptr_t)i);
                 lv_obj_t *l=lv_label_create(b);
@@ -1319,7 +1359,7 @@ void create_screen_door_cam() {
                 lv_label_set_text(l, i ? "Тест микрофона" : "Тест динамика");
                 lv_obj_center(l);
             }
-            sound_test_label=home_label(settings_sound_page, "Готово к тесту", 12, 340, &ui_font_roboto, 0x94a9c2);
+            sound_test_label=home_label(settings_sound_page, "Готово к тесту", 12, 365, &ui_font_roboto, 0x94a9c2);
             lv_obj_set_width(sound_test_label, 410);
             lv_timer_create(sound_test_tick, 200, NULL);
 

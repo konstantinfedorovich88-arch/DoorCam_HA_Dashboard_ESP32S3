@@ -10,6 +10,7 @@
 #include <string.h>
 #include "dashboard_usb.h"
 #include "doorcam_feedback.h"
+#include "doorcam_ringtone.h"
 
 static atomic_int status; /* 0 idle, 1 tone, 2 record, 3 playback, 4 done, 5 error */
 static atomic_int peak;
@@ -23,7 +24,7 @@ static atomic_uint stream_volume=80, stream_gain=50;
 void dashboard_audio_stream_set(unsigned mode,unsigned vol,unsigned mic_gain);
 
 static unsigned volume, gain;
-static bool record_test;
+static bool record_test, preview_test;
 #define RATE 16000
 #define BLOCK 160
 _Static_assert(BLOCK==DC_FB_BLOCK,"Feedback block size must match USB speech");
@@ -77,9 +78,9 @@ static esp_err_t audio_prepare(void)
     return err;
 }
 
-void dashboard_audio_init(void)
+bool dashboard_audio_init(void)
 {
-    (void)audio_prepare();
+    return audio_prepare()==ESP_OK;
 }
 
 static void audio_task(void *arg)
@@ -130,9 +131,13 @@ static void audio_task(void *arg)
     int32_t prev_in = 0, hp = 0;
     int32_t envelope = 0;
     unsigned agc_q8 = 256;
-    for (unsigned pos = 0; pos < (record_test ? SAMPLES : RATE); pos += BLOCK) {
+    for (unsigned pos = 0; pos < (preview_test ? RATE*10 : record_test ? SAMPLES : RATE); pos += BLOCK) {
         if(atomic_load(&stream_mode)) goto done;
-        for (unsigned i = 0; i < BLOCK; ++i) {
+        if(preview_test){
+            int16_t wave[BLOCK];dc_ring_fill(pos/BLOCK,dc_ring_choice(),wave);
+            unsigned level=dc_ring_volume();
+            for(unsigned i=0;i<BLOCK;i++)block[2*i]=block[2*i+1]=(int32_t)wave[i]*(int32_t)level/100*65536;
+        } else for (unsigned i = 0; i < BLOCK; ++i) {
             unsigned phase = (pos+i) % 32;
             int32_t tone = phase < 16 ? (int32_t)phase*1024-8192 : 24576-(int32_t)phase*1024;
             int32_t sample = tone;
@@ -181,7 +186,7 @@ bool dashboard_audio_start(bool mic, unsigned vol, unsigned mic_gain)
     atomic_store(&peak, 0);
     volume = vol > 100 ? 100 : vol;
     gain = mic_gain > 100 ? 100 : mic_gain;
-    record_test = mic;
+    record_test = mic; preview_test=false;
     if (xTaskCreatePinnedToCore(audio_task, "dash_audio", 4096, NULL, 4, NULL, 0) != pdPASS) {
         atomic_store(&status, 5); return false;
     }
@@ -189,6 +194,18 @@ bool dashboard_audio_start(bool mic, unsigned vol, unsigned mic_gain)
 }
 
 
+
+bool dashboard_audio_busy(void)
+{
+    int st=atomic_load(&status);return (st>=1&&st<=3)||atomic_load(&stream_mode)||atomic_load(&stream_running);
+}
+bool dashboard_audio_preview(void)
+{
+    if(dashboard_audio_busy())return false;
+    atomic_store(&status,1);record_test=false;preview_test=true;
+    if(xTaskCreatePinnedToCore(audio_task,"dash_ring_test",4096,NULL,4,NULL,0)!=pdPASS){atomic_store(&status,5);return false;}
+    return true;
+}
 
 static void stream_task(void *arg)
 {
@@ -229,14 +246,21 @@ static void stream_task(void *arg)
         else played++;
         unsigned vol=atomic_load(&stream_volume);
         unsigned old_notches=feedback.notch_count,old_ceiling=feedback.ceiling_q8;
-        unsigned cut=dc_feedback_update(&feedback,pcm,got&&vol>0);
+        unsigned cut=dc_feedback_update(&feedback,pcm,got&&vol>0&&mode!=2);
         if(feedback.notch_count!=old_notches || feedback.ceiling_q8!=old_ceiling)
             ESP_LOGW("DASH_AUDIO","Acoustic feedback: hz=%u gain_pct=%u ceiling_pct=%u notches=%u recurrences=%u",
                 feedback.last_bin*100,cut*100/DC_FB_FULL,feedback.ceiling_q8*100/DC_FB_FULL,
                 feedback.notch_count,feedback.recurrences);
         if(ramp_q8<256)ramp_q8+=16; /* Soft start, 160 ms. */
         unsigned output_gain=cut<ramp_q8?cut:ramp_q8;
-        for(unsigned i=0;i<BLOCK;i++){
+        if(mode==2){
+            dc_ring_fill(phase,dc_ring_choice(),pcm);vol=dc_ring_volume();
+            for(unsigned i=0;i<BLOCK;i++){
+                (void)dc_feedback_filter(&feedback,0);
+                int32_t v=(int32_t)pcm[i]*(int32_t)vol/100*(int32_t)ramp_q8/256;
+                block[2*i]=block[2*i+1]=v*65536;
+            }
+        } else for(unsigned i=0;i<BLOCK;i++){
             int32_t in=pcm[i];
             hp=in-prev+hp*248/256;prev=in;
             int32_t mag=abs(hp);
@@ -247,20 +271,14 @@ static void stream_task(void *arg)
             if(target<agc)agc-=(agc-target+15)/16;else agc+=(target-agc+1023)/1024;
             int32_t drive=hp*(int32_t)agc/256*6;
             /* Ring competes neither with UI nor the capture task. */
-            bool ringing=mode==2 && phase%150<50;
-            if(ringing){
-                unsigned step=(phase*BLOCK+i)%32;
-                drive=(step<16?(int32_t)step*1024-8192:24576-(int32_t)step*1024)*3;
-            }
             mag=abs(drive);
             if(mag>16384)mag=16384+(mag-16384)/4;
             if(mag>30000)mag=30000;
             int32_t v=(drive<0?-mag:mag)*(int32_t)vol/100;
             /* Apply the guard after compression: AGC must not cancel its cut.
              * The locally generated ringing signal is not a feedback sample. */
-            if(ringing)(void)dc_feedback_filter(&feedback,0);
-            else v=dc_feedback_filter(&feedback,v);
-            v=v*(int32_t)(ringing?ramp_q8:output_gain)/256;
+            v=dc_feedback_filter(&feedback,v);
+            v=v*(int32_t)output_gain/256;
             block[2*i]=block[2*i+1]=v*65536;
         }
         phase++;

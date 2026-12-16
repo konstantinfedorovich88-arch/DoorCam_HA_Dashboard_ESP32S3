@@ -1,3 +1,6 @@
+#define DC_OTA_BOOT_IMPLEMENTATION
+#include "doorcam_ota.h"
+#include "doorcam_ringtone.h"
 #include "esp_log.h"
 #include "esp_sntp.h"
 #include <stdlib.h>
@@ -61,7 +64,7 @@ static void touch_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
     data->state = pressed ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
 }
 
-static void dashboard_start_network(void);
+static bool dashboard_start_network(void);
 
 static void dashboard_lvgl_task(void *arg)
 {
@@ -184,9 +187,9 @@ static void dashboard_lvgl_task(void *arg)
     ESP_LOGI(TAG, "RGB diagnostic: splash at 10 seconds, Wi-Fi still OFF; starting network next");
     /* LCD and USB have their reservations; reserve I2S before Wi-Fi/HA
      * fragment the remaining DMA-capable internal heap. */
-    extern void dashboard_audio_init(void);
-    dashboard_audio_init();
-    dashboard_start_network();
+    extern bool dashboard_audio_init(void);
+    bool audio_ok=dashboard_audio_init();
+    bool network_ok=dashboard_start_network();
     ui_init();
     if (lv_screen_active() != splash) lv_obj_delete(splash);
     ESP_LOGI(TAG, "LVGL UI created; Wi-Fi settings available");
@@ -214,6 +217,10 @@ static void dashboard_lvgl_task(void *arg)
             last_ui_poll = now_ms;
             dashboard_video_call_poll();
             ui_tick();
+            if(atomic_load(&dc_ota_pending)&&audio_ok&&network_ok){
+                dash_wifi_snapshot_t wifi;dash_wifi_snapshot(&wifi);
+                if(wifi.connected && esp_timer_get_time()>20000000LL) dc_ota_boot_healthy();
+            }
         }
         int64_t handler_start = esp_timer_get_time();
         uint32_t wait_ms = lv_timer_handler();
@@ -268,26 +275,29 @@ static void dashboard_ha_start_task(void *arg)
     vTaskDelete(NULL);
 }
 
-static void dashboard_start_network(void)
+static bool dashboard_start_network(void)
 {
     ESP_LOGI(TAG, "RGB diagnostic: starting Wi-Fi after splash");
     esp_err_t wifi_err = dash_wifi_init();
     if (wifi_err != ESP_OK) {
         ESP_LOGE(TAG, "Wi-Fi init failed: %s", esp_err_to_name(wifi_err));
-        return;
+        return false;
     }
     esp_sntp_setoperatingmode(SNTP_OPMODE_POLL);
     esp_sntp_setservername(0, "pool.ntp.org");
     esp_sntp_setservername(1, "time.google.com");
     esp_sntp_init();
+    dc_ring_init(); /* Wi-Fi initialization has initialized NVS. */
     esp_err_t web_err = dashboard_ha_web_start();
     if (web_err != ESP_OK) ESP_LOGE(TAG, "HA web setup failed: %s", esp_err_to_name(web_err));
     if (xTaskCreate(dashboard_ha_start_task, "ha_start", 4096, NULL, 4, NULL) != pdPASS)
         ESP_LOGE(TAG, "Failed to create HA startup task");
+    return web_err==ESP_OK;
 }
 
 void app_main(void)
 {
+    dc_ota_boot_begin();
     setenv("TZ", "MSK-3", 1);
     tzset();
     ESP_LOGI(TAG, "RGB diagnostic: display and splash first; network starts afterwards");
